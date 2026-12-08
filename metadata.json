@@ -1,0 +1,6 @@
+{
+  "name": "KALVI 40 – Online Donation Platform",
+  "description": "Official online donation, instant PDF receipt, and donor management platform for KALVI 40.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,425 @@
+import React, { useEffect, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Loader2,
+  RefreshCw,
+  ShieldCheck,
+  XCircle,
+} from 'lucide-react';
+import { useToast } from '../../components/ToastProvider.tsx';
+import { useRouter } from '../../lib/router.tsx';
+import { formatINR } from '../../server/validation.ts';
+import type {
+  DashboardStats,
+  DonationWithDonor,
+  PaymentWebhookEvent,
+  RazorpayStatusSummary,
+} from '../../types.ts';
+
+export function AdminDashboardPage({ token }: { token: string }) {
+  const { navigate } = useRouter();
+  const { showToast } = useToast();
+  const [loading, setLoading] = useState(true);
+  const [testingConn, setTestingConn] = useState(false);
+  const [error, setError] = useState('');
+  const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [recentDonations, setRecentDonations] = useState<DonationWithDonor[]>([]);
+  const [webhookEvents, setWebhookEvents] = useState<PaymentWebhookEvent[]>([]);
+  const [razorpayStatus, setRazorpayStatus] = useState<RazorpayStatusSummary | null>(null);
+
+  const loadData = async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await fetch('/api/admin/dashboard', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to load dashboard.');
+      setStats(data.stats);
+      setRecentDonations(data.recentDonations ?? []);
+      setWebhookEvents(data.webhookEvents ?? []);
+      setRazorpayStatus(data.razorpayStatus ?? null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to load dashboard.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleTestConnection = async () => {
+    setTestingConn(true);
+    try {
+      const res = await fetch('/api/admin/razorpay/verify-connection', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to test Razorpay connection.');
+      setRazorpayStatus(data.razorpayStatus);
+      if (data.razorpayStatus?.connectionStatus === 'connected') {
+        showToast('success', 'Razorpay API connection verified.');
+      } else {
+        showToast('error', data.razorpayStatus?.statusMessage || 'Razorpay authentication failed.');
+      }
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Connection test failed.');
+    } finally {
+      setTestingConn(false);
+    }
+  };
+
+  useEffect(() => {
+    loadData();
+  }, [token]);
+
+  if (loading && !stats) {
+    return (
+      <div className="py-20 flex items-center justify-center">
+        <Loader2 className="w-7 h-7 text-[#0F2D5C] animate-spin" />
+      </div>
+    );
+  }
+
+  if (error && !stats) {
+    return (
+      <div className="rounded-xl border border-red-200 bg-red-50 p-6 text-sm text-red-900">
+        {error}
+      </div>
+    );
+  }
+
+  const cards = [
+    {
+      label: 'Total Donations',
+      value: `₹${formatINR(stats?.totalDonationsAmount ?? 0)}`,
+      sub: 'Verified captured volume',
+    },
+    {
+      label: 'Successful Payments',
+      value: String(stats?.totalSuccessfulTransactions ?? 0),
+      sub: 'Paid & receipted orders',
+    },
+    {
+      label: 'Total Donors',
+      value: String(stats?.totalDonors ?? 0),
+      sub: 'Unique verified contributors',
+    },
+    {
+      label: "Today's Donations",
+      value: `₹${formatINR(stats?.todaysDonationsAmount ?? 0)}`,
+      sub: `${stats?.todaysDonationsCount ?? 0} verified today`,
+    },
+    {
+      label: 'Pending Payments',
+      value: String(stats?.pendingPaymentsCount ?? 0),
+      sub: 'Awaiting checkout or webhook',
+    },
+    {
+      label: 'Failed Payments',
+      value: String(stats?.failedPaymentsCount ?? 0),
+      sub: 'Cancelled or declined attempts',
+    },
+  ];
+
+  const isConnected = razorpayStatus?.connectionStatus === 'connected';
+  const isAuthFailed = razorpayStatus?.connectionStatus === 'auth_failed';
+
+  return (
+    <div className="space-y-8">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="font-display font-bold text-2xl text-[#0F2D5C]">
+            Donation Overview
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            Real-time verified transactions, Razorpay gateway diagnostics, and donor totals.
+          </p>
+        </div>
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={loadData}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-sm font-medium text-slate-700"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            <span>Refresh</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => navigate('/admin/donations')}
+            className="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-[#0F2D5C] hover:bg-[#1E3A8A] text-white text-sm font-semibold"
+          >
+            <span>Manage Donations</span>
+            <ArrowRight className="w-4 h-4" />
+          </button>
+        </div>
+      </div>
+
+      {/* Razorpay Integration Status Card */}
+      {razorpayStatus && (
+        <section className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+          <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5">
+              <ShieldCheck className="w-5 h-5 text-[#0F2D5C]" />
+              <h2 className="font-display font-semibold text-base text-[#0F2D5C]">
+                Razorpay Payment Gateway Integration
+              </h2>
+            </div>
+            <button
+              type="button"
+              disabled={testingConn}
+              onClick={handleTestConnection}
+              className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 disabled:opacity-60 text-xs font-semibold text-slate-700"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${testingConn ? 'animate-spin' : ''}`} />
+              <span>{testingConn ? 'Verifying...' : 'Test Connection'}</span>
+            </button>
+          </div>
+
+          <div className="p-5 space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 text-xs">
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3.5">
+                <p className="text-slate-500">Payment Gateway Status</p>
+                <p
+                  className={`mt-1.5 font-semibold flex items-center gap-1.5 ${
+                    isConnected
+                      ? 'text-emerald-700'
+                      : isAuthFailed
+                        ? 'text-red-700'
+                        : 'text-amber-700'
+                  }`}
+                >
+                  {isConnected ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  ) : isAuthFailed ? (
+                    <XCircle className="w-4 h-4 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                  )}
+                  <span>
+                    {isConnected
+                      ? 'Active & Ready'
+                      : isAuthFailed
+                        ? 'Authentication Failed'
+                        : razorpayStatus.gatewayStatus === 'not_configured'
+                          ? 'Not Configured'
+                          : 'Gateway Error'}
+                  </span>
+                </p>
+              </div>
+
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3.5">
+                <p className="text-slate-500">Razorpay Mode</p>
+                <p className="mt-1.5 font-semibold text-slate-900">
+                  {razorpayStatus.mode === 'test'
+                    ? 'Test Mode (rzp_test_)'
+                    : razorpayStatus.mode === 'live'
+                      ? 'Live Mode (rzp_live_)'
+                      : 'Unconfigured'}
+                </p>
+              </div>
+
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3.5">
+                <p className="text-slate-500">API Key Configuration</p>
+                <p className="mt-1.5 font-mono text-slate-900">
+                  {razorpayStatus.keyIdMasked || 'Key ID: Not Set'}
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-500">
+                  Secret Key: {razorpayStatus.secretMask}
+                </p>
+              </div>
+
+              <div className="rounded-lg bg-slate-50 border border-slate-200 p-3.5">
+                <p className="text-slate-500">Connection Status</p>
+                <p
+                  className={`mt-1.5 font-semibold ${
+                    isConnected
+                      ? 'text-emerald-700'
+                      : isAuthFailed
+                        ? 'text-red-700'
+                        : 'text-amber-700'
+                  }`}
+                >
+                  {isConnected
+                    ? 'Connected (Verified)'
+                    : isAuthFailed
+                      ? 'Rejected by Razorpay API'
+                      : razorpayStatus.connectionStatus === 'not_configured'
+                        ? 'Awaiting Secrets'
+                        : 'Connection Error'}
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                  Checked {new Date(razorpayStatus.checkedAt).toLocaleTimeString('en-IN')}
+                </p>
+              </div>
+            </div>
+
+            <div
+              className={`rounded-lg border px-4 py-3 text-xs leading-relaxed ${
+                isConnected
+                  ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                  : isAuthFailed
+                    ? 'border-red-200 bg-red-50 text-red-900'
+                    : 'border-amber-200 bg-amber-50 text-amber-900'
+              }`}
+            >
+              {razorpayStatus.statusMessage}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* 6 Required Dashboard Cards */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-5">
+        {cards.map((c) => (
+          <div
+            key={c.label}
+            className="rounded-xl border border-slate-200 bg-white p-5"
+          >
+            <p className="text-xs font-medium text-slate-500">{c.label}</p>
+            <p className="mt-2 font-display font-bold text-2xl sm:text-3xl text-[#0F2D5C] tabular-nums">
+              {c.value}
+            </p>
+            <p className="mt-1.5 text-xs text-slate-500">{c.sub}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* Transaction History */}
+      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
+          <h2 className="font-display font-semibold text-base text-[#0F2D5C]">
+            Transaction History
+          </h2>
+          <button
+            type="button"
+            onClick={() => navigate('/admin/donations')}
+            className="text-xs font-semibold text-[#1D4ED8] hover:underline"
+          >
+            View All Donations
+          </button>
+        </div>
+
+        {recentDonations.length === 0 ? (
+          <div className="p-10 text-center text-sm text-slate-500">
+            No donation transactions recorded yet. Once donors initiate checkout, records will appear here.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                <tr>
+                  <th className="px-4 py-3">Receipt No.</th>
+                  <th className="px-4 py-3">Donor</th>
+                  <th className="px-4 py-3">Purpose</th>
+                  <th className="px-4 py-3">Method</th>
+                  <th className="px-4 py-3 text-right">Amount</th>
+                  <th className="px-4 py-3">Payment Status</th>
+                  <th className="px-4 py-3">Email Status</th>
+                  <th className="px-4 py-3">Date</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {recentDonations.map((d) => (
+                  <tr key={d.id} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-3 font-mono text-xs text-slate-800 whitespace-nowrap">
+                      {d.receipt_number || '—'}
+                    </td>
+                    <td className="px-4 py-3">
+                      <p className="font-medium text-slate-900">{d.donor.full_name}</p>
+                      <p className="text-xs text-slate-500">{d.donor.email}</p>
+                    </td>
+                    <td className="px-4 py-3 text-slate-600">{d.purpose}</td>
+                    <td className="px-4 py-3 text-xs font-mono uppercase text-slate-600 whitespace-nowrap">
+                      {d.payment_method || '—'}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                      ₹{formatINR(d.amount)}
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <span
+                        className={`text-xs font-semibold ${
+                          d.payment_status === 'paid'
+                            ? 'text-emerald-700'
+                            : d.payment_status === 'failed'
+                              ? 'text-red-700'
+                              : 'text-amber-700'
+                        }`}
+                      >
+                        {d.payment_status.toUpperCase()}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 whitespace-nowrap">
+                      <span
+                        className={`text-xs font-semibold ${
+                          d.email_status === 'sent'
+                            ? 'text-emerald-700'
+                            : d.email_status === 'failed'
+                              ? 'text-red-700'
+                              : 'text-slate-500'
+                        }`}
+                      >
+                        {d.email_status.toUpperCase()}
+                      </span>
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                      {new Date(d.paid_at ?? d.created_at).toLocaleDateString('en-IN')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      {/* Webhook Events */}
+      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200">
+          <h2 className="font-display font-semibold text-base text-[#0F2D5C]">
+            Razorpay Webhook Audit Log
+          </h2>
+        </div>
+        {webhookEvents.length === 0 ? (
+          <div className="p-8 text-center text-sm text-slate-500">
+            No Razorpay webhook events processed yet.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-600">
+                <tr>
+                  <th className="px-4 py-3">Event ID</th>
+                  <th className="px-4 py-3">Event Type</th>
+                  <th className="px-4 py-3">Order ID</th>
+                  <th className="px-4 py-3">Processing Status</th>
+                  <th className="px-4 py-3">Processed At</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-mono">
+                {webhookEvents.map((ev) => (
+                  <tr key={ev.id}>
+                    <td className="px-4 py-2.5 text-slate-700 truncate max-w-[180px]">
+                      {ev.event_id}
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-900">{ev.event_type}</td>
+                    <td className="px-4 py-2.5 text-slate-600">{ev.razorpay_order_id || '—'}</td>
+                    <td className="px-4 py-2.5 font-sans font-semibold text-slate-800">
+                      {ev.processing_status}
+                    </td>
+                    <td className="px-4 py-2.5 text-slate-600 tabular-nums">
+                      {new Date(ev.processed_at).toLocaleString('en-IN')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
