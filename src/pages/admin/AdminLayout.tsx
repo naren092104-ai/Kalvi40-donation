@@ -7,6 +7,7 @@ import {
   LogOut,
   Menu,
   Settings,
+  Users,
   X,
 } from 'lucide-react';
 import { KalviLogo } from '../../components/KalviLogo.tsx';
@@ -34,6 +35,7 @@ export function AdminLayout({
     { path: '/admin', label: 'Dashboard', icon: LayoutDashboard },
     { path: '/admin/donations', label: 'Donations Management', icon: ListChecks },
     { path: '/admin/receipts', label: 'Receipt Management', icon: FileText },
+    { path: '/admin/users', label: 'User Management', icon: Users },
     { path: '/admin/settings', label: 'Settings', icon: Settings },
   ];
 

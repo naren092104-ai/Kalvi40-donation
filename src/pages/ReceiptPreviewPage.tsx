@@ -120,8 +120,9 @@ export function ReceiptPreviewPage({
     .format(new Date(donation.paid_at ?? donation.created_at))
     .replace(/\//g, '-');
 
-  const issuerName = settings.legal_issuer_name || settings.organization_name || 'KALVI 40';
-  const trustMatch = /^(.+?)\s+(TRUST)$/i.exec(issuerName.trim());
+  const rawOrgName = (settings.organization_name || 'KALVI40').trim();
+  const brandTitle = /^kalvi\s*40$/i.test(rawOrgName) ? 'KALVI40' : rawOrgName;
+  const legalIssuer = (settings.legal_issuer_name || '').trim();
   const amountStr = `${formatINR(donation.amount)}/-`;
   const wordsClean = numberToIndianWords(donation.amount)
     .replace(/^Rupees\s+/i, '')
@@ -130,6 +131,8 @@ export function ReceiptPreviewPage({
   const donorDisplay = donation.donor.pan_number
     ? `${donation.donor.full_name} (PAN: ${donation.donor.pan_number})`
     : donation.donor.full_name;
+  const donorAddress = donation.donor.address?.trim() || '';
+  const hasAddress = donorAddress.length > 0;
 
   const regText = settings.registration_number?.trim()
     ? settings.registration_number.trim().startsWith('(')
@@ -171,27 +174,21 @@ export function ReceiptPreviewPage({
           </div>
         </div>
 
-        {/* Exact Physical-Style Horizontal Receipt Slip */}
+        {/* Classic Physical-Style Horizontal Receipt Slip */}
         <div className="bg-white border border-slate-300 shadow-sm rounded-md p-5 sm:p-8 text-slate-800">
-          {/* Header with Logo & Centered Legal Issuer Details */}
+          {/* Header with Logo & Centered KALVI40 + Legal Trust Details */}
           <div className="relative flex flex-col items-center text-center pb-4">
             <div className="sm:absolute sm:left-0 sm:top-0 mb-3 sm:mb-0">
               <KalviLogo customLogoUrl={settings.custom_logo_data_url} size={56} />
             </div>
 
-            {trustMatch ? (
-              <>
-                <h1 className="font-display font-bold text-xl sm:text-2xl text-slate-800 tracking-tight leading-none">
-                  {trustMatch[1]}
-                </h1>
-                <p className="mt-1 text-[10px] font-bold tracking-[0.22em] text-slate-800 uppercase">
-                  {trustMatch[2]}
-                </p>
-              </>
-            ) : (
-              <h1 className="font-display font-bold text-xl sm:text-2xl text-slate-800 tracking-tight">
-                {issuerName}
-              </h1>
+            <h1 className="font-display font-bold text-xl sm:text-2xl text-[#0F2D5C] tracking-tight leading-none">
+              {brandTitle}
+            </h1>
+            {legalIssuer && legalIssuer.toLowerCase() !== brandTitle.toLowerCase() && (
+              <p className="mt-1.5 text-xs font-bold tracking-wide text-slate-800">
+                {legalIssuer}
+              </p>
             )}
             {regText && (
               <p className="mt-1 text-xs font-semibold text-slate-700">{regText}</p>
@@ -207,7 +204,7 @@ export function ReceiptPreviewPage({
           <div className="mt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="flex items-baseline gap-2 text-sm">
               <span className="font-semibold text-slate-800 whitespace-nowrap">R. No. :</span>
-              <span className="font-mono font-bold text-[#1E3A8A] border-b border-dotted border-slate-500 px-2 pb-0.5 min-w-[140px]">
+              <span className="font-mono font-bold text-[#1E3A8A] border-b border-dotted border-slate-500 px-2 pb-0.5 min-w-[155px]">
                 {donation.receipt_number}
               </span>
             </div>
@@ -218,7 +215,7 @@ export function ReceiptPreviewPage({
 
             <div className="flex items-baseline gap-2 text-sm">
               <span className="font-semibold text-slate-800 whitespace-nowrap">Date :</span>
-              <span className="font-mono font-bold text-[#1E3A8A] border-b border-dotted border-slate-500 px-2 pb-0.5 min-w-[130px]">
+              <span className="font-mono font-bold text-[#1E3A8A] border-b border-dotted border-slate-500 px-2 pb-0.5 min-w-[115px]">
                 {receiptDateUpper}
               </span>
             </div>
@@ -234,12 +231,14 @@ export function ReceiptPreviewPage({
               <span className="italic text-slate-800">the sum of</span>
             </div>
 
-            <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-              <span className="italic text-slate-800">Address :</span>
-              <span className="flex-1 min-w-[200px] font-semibold text-sm text-[#1E3A8A] border-b border-dotted border-slate-500 px-2 pb-0.5">
-                {donation.donor.address?.trim() || '—'}
-              </span>
-            </div>
+            {hasAddress && (
+              <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                <span className="italic text-slate-800">Address :</span>
+                <span className="flex-1 min-w-[200px] font-semibold text-sm text-[#1E3A8A] border-b border-dotted border-slate-500 px-2 pb-0.5">
+                  {donorAddress}
+                </span>
+              </div>
+            )}
 
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
               <span className="font-semibold italic text-slate-800">Rs.</span>
@@ -256,7 +255,7 @@ export function ReceiptPreviewPage({
             <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
               <span className="italic text-slate-800">towards</span>
               <span className="flex-1 min-w-[200px] font-semibold text-[#1E3A8A] border-b border-dotted border-slate-500 px-2 pb-0.5">
-                Donation - {settings.organization_name || 'Kalvi 40'} ({donation.purpose})
+                Donation - {brandTitle} ({donation.purpose})
               </span>
             </div>
 
@@ -267,7 +266,7 @@ export function ReceiptPreviewPage({
                 {donation.razorpay_payment_id || donation.razorpay_order_id}
               </span>
               <span className="font-semibold italic text-slate-800">Dt.</span>
-              <span className="font-mono font-bold text-xs sm:text-sm text-[#1E3A8A] border-b border-dotted border-slate-500 px-2 pb-0.5 min-w-[100px]">
+              <span className="font-mono font-bold text-xs sm:text-sm text-[#1E3A8A] border-b border-dotted border-slate-500 px-2 pb-0.5 min-w-[95px]">
                 {txNumericDate}
               </span>
             </div>
@@ -310,7 +309,7 @@ export function ReceiptPreviewPage({
             </div>
 
             <div className="sm:col-span-4 text-center">
-              <p className="text-xs font-bold text-slate-800">For {issuerName}</p>
+              <p className="text-xs font-bold text-slate-800">For {legalIssuer || brandTitle}</p>
               <div className="mt-6 border-t border-slate-500 pt-1">
                 {settings.authorized_signatory_name && (
                   <p className="text-xs italic font-semibold text-[#1E3A8A]">

@@ -13,6 +13,20 @@ export interface Donor {
   created_at: string;
 }
 
+export interface DonorSummary extends Donor {
+  total_donated_amount: number;
+  paid_donations_count: number;
+  total_attempts_count: number;
+  last_donation_at: string | null;
+}
+
+export interface AdminUserPublic {
+  id: string;
+  email: string;
+  role: 'super_admin' | 'admin';
+  created_at: string;
+}
+
 export interface Donation {
   id: string;
   donor_id: string;
@@ -72,6 +86,7 @@ export interface PlatformSettings {
   support_phone: string;
   custom_logo_data_url: string;
   pan_field_mode: PanFieldMode;
+  pan_mandatory_above_amount: number | null;
   min_donation_amount: number;
   max_donation_amount: number;
   impact_students_supported: string;
@@ -100,6 +115,7 @@ export interface DashboardStats {
   todaysDonationsCount: number;
   pendingPaymentsCount: number;
   failedPaymentsCount: number;
+  unsentEmailsCount: number;
 }
 
 export interface RazorpayStatusSummary {
@@ -113,6 +129,25 @@ export interface RazorpayStatusSummary {
   connectionStatus: 'connected' | 'auth_failed' | 'not_configured' | 'error';
   statusMessage: string;
   checkedAt: string;
+}
+
+export interface RazorpayCapturedPayment {
+  paymentId: string;
+  orderId: string | null;
+  amount: number;
+  currency: string;
+  status: string;
+  captured: boolean;
+  method: string | null;
+  methodDetails: string | null;
+  donorName: string;
+  email: string;
+  contact: string;
+  purpose: string;
+  createdAt: string;
+  linkedDonationId: string | null;
+  linkedReceiptNumber: string | null;
+  linkedPaymentStatus: PaymentStatus | null;
 }
 
 export interface DonationFormInput {

@@ -1,6 +1,32 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import nodemailer, { type Transporter } from 'nodemailer';
 import type { DonationWithDonor, PlatformSettings } from '../types.ts';
 import { formatINR } from './validation.ts';
+
+const CERTIFICATE_80G_FILENAME = 'BumbleB_Trust_80G_Certificate.pdf';
+const CERTIFICATE_80G_CANDIDATE_PATHS = [
+  path.resolve(process.cwd(), 'public/assets/aistudio/BUMBLE_B_TRUST-_80G_till_AY2031__1__d084df77.pdf'),
+  path.resolve(process.cwd(), 'dist/assets/aistudio/BUMBLE_B_TRUST-_80G_till_AY2031__1__d084df77.pdf'),
+];
+
+let cached80gPdfBuffer: Buffer | null = null;
+
+export function get80gCertificatePdfBuffer(): Buffer {
+  if (cached80gPdfBuffer) {
+    return cached80gPdfBuffer;
+  }
+  for (const candidatePath of CERTIFICATE_80G_CANDIDATE_PATHS) {
+    if (fs.existsSync(candidatePath)) {
+      const buf = fs.readFileSync(candidatePath);
+      if (buf.subarray(0, 5).toString('utf8') === '%PDF-') {
+        cached80gPdfBuffer = buf;
+        return buf;
+      }
+    }
+  }
+  throw new Error('Required 80G certificate PDF file is missing on server.');
+}
 
 function escapeHtml(text: string): string {
   return text
@@ -97,7 +123,7 @@ export async function sendDonationReceiptEmail(params: {
     `Thank you for your generous contribution to ${orgName}.`,
     `Your donation of ₹${amountText} has been successfully received.`,
     '',
-    'Your official donation receipt is attached to this email.',
+    'Your official donation receipt and BumbleB TRUST Section 80G approval certificate are attached to this email.',
     '',
     `Receipt Number: ${receiptNumber}`,
     `Payment ID: ${paymentId}`,
@@ -135,7 +161,7 @@ export async function sendDonationReceiptEmail(params: {
                 Your donation of <strong style="color:#0F2D5C;">₹${escapeHtml(amountText)}</strong> has been successfully received.
               </p>
               <p style="margin:0 0 20px 0;font-size:15px;line-height:1.6;">
-                Your official donation receipt is attached to this email.
+                Your official donation receipt and <strong>BumbleB TRUST Section 80G approval certificate</strong> are attached to this email.
               </p>
 
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#F8FAFC;border:1px solid #E2E8F0;border-radius:8px;margin-bottom:22px;">
@@ -184,6 +210,7 @@ export async function sendDonationReceiptEmail(params: {
 </html>`;
 
   try {
+    const certificate80gBuffer = get80gCertificatePdfBuffer();
     const transporter = transporterOverride ?? createSmtpTransporter();
     const info = await transporter.sendMail({
       from: `"${fromName.replace(/"/g, '')}" <${fromEmail}>`,
@@ -195,6 +222,11 @@ export async function sendDonationReceiptEmail(params: {
         {
           filename: `KALVI40_Donation_Receipt_${receiptNumber}.pdf`,
           content: pdfBuffer,
+          contentType: 'application/pdf',
+        },
+        {
+          filename: CERTIFICATE_80G_FILENAME,
+          content: certificate80gBuffer,
           contentType: 'application/pdf',
         },
       ],

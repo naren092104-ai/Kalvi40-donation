@@ -45,6 +45,7 @@ export function validateDonationInput(
     minAmount: number;
     maxAmount: number;
     panMode: PanFieldMode;
+    panMandatoryAboveAmount?: number | null;
   }
 ): Record<string, string> {
   const errors: Record<string, string> = {};
@@ -62,23 +63,42 @@ export function validateDonationInput(
     errors.email = 'Please enter a valid email address for receipt delivery.';
   }
 
-  const pan = normalizePan(input.panNumber || '');
-  if (options.panMode === 'required' && !pan) {
-    errors.panNumber = 'PAN number is required.';
-  } else if (pan && options.panMode !== 'hidden' && !isValidPan(pan)) {
-    errors.panNumber = 'Invalid PAN format (expected e.g. ABCDE1234F).';
-  }
-
   const amount = Number(input.amount);
   if (!Number.isFinite(amount) || amount < options.minAmount || amount > options.maxAmount) {
     errors.amount = `Donation amount must be between ₹${formatINR(options.minAmount)} and ₹${formatINR(options.maxAmount)}.`;
+  }
+
+  const panThreshold =
+    options.panMandatoryAboveAmount !== null &&
+    options.panMandatoryAboveAmount !== undefined &&
+    Number(options.panMandatoryAboveAmount) > 0
+      ? Number(options.panMandatoryAboveAmount)
+      : null;
+  const isPanRequiredByAmount =
+    panThreshold !== null && Number.isFinite(amount) && amount > panThreshold;
+  const effectivePanRequired =
+    panThreshold !== null ? isPanRequiredByAmount : options.panMode === 'required';
+  const showPanField = options.panMode !== 'hidden' || isPanRequiredByAmount;
+
+  const pan = normalizePan(input.panNumber || '');
+  if (effectivePanRequired && !pan) {
+    errors.panNumber = isPanRequiredByAmount
+      ? `PAN number is mandatory for donations above ₹${formatINR(panThreshold!)}.`
+      : 'PAN number is required.';
+  } else if (pan && showPanField && !isValidPan(pan)) {
+    errors.panNumber = 'Invalid PAN format (expected e.g. ABCDE1234F).';
   }
 
   if (!input.purpose || !input.purpose.trim()) {
     errors.purpose = 'Please select a donation purpose.';
   }
 
-  if (input.address && input.address.trim().length > 350) {
+  const addr = (input.address || '').trim();
+  if (!addr) {
+    errors.address = 'Please enter your complete address for the official receipt.';
+  } else if (addr.length < 5) {
+    errors.address = 'Please enter a valid complete address (at least 5 characters).';
+  } else if (addr.length > 350) {
     errors.address = 'Address cannot exceed 350 characters.';
   }
 

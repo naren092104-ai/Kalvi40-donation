@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS public.platform_settings (
   support_phone TEXT NOT NULL DEFAULT '',
   custom_logo_data_url TEXT NOT NULL DEFAULT '',
   pan_field_mode TEXT NOT NULL DEFAULT 'optional' CHECK (pan_field_mode IN ('optional', 'required', 'hidden')),
+  pan_mandatory_above_amount NUMERIC(12, 2),
   min_donation_amount NUMERIC(12, 2) NOT NULL DEFAULT 10,
   max_donation_amount NUMERIC(12, 2) NOT NULL DEFAULT 100000,
   impact_students_supported TEXT NOT NULL DEFAULT '',

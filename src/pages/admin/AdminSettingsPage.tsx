@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Loader2, Save, Trash2, Upload } from 'lucide-react';
 import { KalviLogo } from '../../components/KalviLogo.tsx';
 import { useToast } from '../../components/ToastProvider.tsx';
-import type { PanFieldMode, PlatformSettings, RazorpayStatusSummary } from '../../types.ts';
+import type { PlatformSettings, RazorpayStatusSummary } from '../../types.ts';
 
 export function AdminSettingsPage({
   token,
@@ -63,15 +63,37 @@ export function AdminSettingsPage({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!form) return;
+    if (
+      panUiMode === 'above_amount' &&
+      (!form.pan_mandatory_above_amount || Number(form.pan_mandatory_above_amount) < 1)
+    ) {
+      showToast('error', 'Please enter the donation amount above which PAN is required.');
+      return;
+    }
     setSaving(true);
     try {
+      const payload: PlatformSettings = {
+        ...form,
+        pan_field_mode:
+          panUiMode === 'above_amount'
+            ? 'optional'
+            : panUiMode === 'required'
+              ? 'required'
+              : panUiMode === 'hidden'
+                ? 'hidden'
+                : 'optional',
+        pan_mandatory_above_amount:
+          panUiMode === 'optional' || panUiMode === 'required'
+            ? null
+            : form.pan_mandatory_above_amount,
+      };
       const res = await fetch('/api/admin/settings', {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify(form),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -87,6 +109,18 @@ export function AdminSettingsPage({
       setSaving(false);
     }
   };
+
+  const panUiMode: 'above_amount' | 'optional' | 'required' | 'hidden' = !form
+    ? 'optional'
+    : form.pan_field_mode === 'hidden'
+      ? 'hidden'
+      : form.pan_mandatory_above_amount !== null &&
+          form.pan_mandatory_above_amount !== undefined &&
+          Number(form.pan_mandatory_above_amount) > 0
+        ? 'above_amount'
+        : form.pan_field_mode === 'required'
+          ? 'required'
+          : 'optional';
 
   if (loading || !form) {
     return (
@@ -306,20 +340,76 @@ export function AdminSettingsPage({
           </div>
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
-              PAN Number Field
+              PAN Number Requirement
             </label>
             <select
-              value={form.pan_field_mode}
-              onChange={(e) =>
-                setForm({ ...form, pan_field_mode: e.target.value as PanFieldMode })
-              }
+              value={panUiMode}
+              onChange={(e) => {
+                const next = e.target.value as 'above_amount' | 'optional' | 'required' | 'hidden';
+                if (next === 'above_amount') {
+                  setForm({
+                    ...form,
+                    pan_field_mode: 'optional',
+                    pan_mandatory_above_amount:
+                      form.pan_mandatory_above_amount && form.pan_mandatory_above_amount > 0
+                        ? form.pan_mandatory_above_amount
+                        : 2000,
+                  });
+                } else if (next === 'optional') {
+                  setForm({
+                    ...form,
+                    pan_field_mode: 'optional',
+                    pan_mandatory_above_amount: null,
+                  });
+                } else if (next === 'required') {
+                  setForm({
+                    ...form,
+                    pan_field_mode: 'required',
+                    pan_mandatory_above_amount: null,
+                  });
+                } else {
+                  setForm({
+                    ...form,
+                    pan_field_mode: 'hidden',
+                  });
+                }
+              }}
               className="w-full px-3.5 py-2 rounded-lg border border-slate-300 bg-white text-sm"
             >
-              <option value="optional">Optional</option>
-              <option value="required">Required</option>
-              <option value="hidden">Hidden</option>
+              <option value="above_amount">Optional · Mandatory above set amount</option>
+              <option value="optional">Optional for all donations</option>
+              <option value="required">Always required for all donations</option>
+              <option value="hidden">Hidden (unless above set amount)</option>
             </select>
           </div>
+          {(panUiMode === 'above_amount' || panUiMode === 'hidden') && (
+            <div>
+              <label className="block text-xs font-medium text-slate-700 mb-1">
+                Require PAN Above Amount (₹)
+              </label>
+              <input
+                type="number"
+                min={1}
+                required={panUiMode === 'above_amount'}
+                value={form.pan_mandatory_above_amount ?? ''}
+                onChange={(e) => {
+                  const raw = e.target.value.trim();
+                  setForm({
+                    ...form,
+                    pan_field_mode: panUiMode === 'hidden' ? 'hidden' : 'optional',
+                    pan_mandatory_above_amount: raw === '' ? null : Number(raw),
+                  });
+                }}
+                placeholder="e.g. 2000"
+                className="w-full px-3.5 py-2 rounded-lg border border-slate-300 text-sm tabular-nums"
+              />
+              <p className="mt-1 text-[11px] text-slate-500">
+                {panUiMode === 'hidden'
+                  ? 'PAN field appears and becomes mandatory only when donation exceeds this amount.'
+                  : 'PAN stays optional up to this amount and becomes mandatory above it.'}
+              </p>
+            </div>
+          )}
           <div>
             <label className="block text-xs font-medium text-slate-700 mb-1">
               Support Email

@@ -12,7 +12,11 @@ import {
   upsertDonor,
 } from '../src/server/db.ts';
 import { sendDonationReceiptEmail } from '../src/server/email.ts';
-import { fulfillVerifiedDonation, resendReceiptEmailOnly } from '../src/server/fulfillment.ts';
+import {
+  fulfillVerifiedDonation,
+  resendReceiptEmailOnly,
+  syncCapturedRazorpayPayments,
+} from '../src/server/fulfillment.ts';
 import { generateReceiptPdfBuffer } from '../src/server/pdf.ts';
 import {
   buildRazorpayCheckoutDisplayConfig,
@@ -145,27 +149,65 @@ async function runTests() {
     });
 
     assert.equal(fulfilled.payment_status, 'paid');
-    assert.ok(fulfilled.receipt_number?.startsWith('K40-'), 'Receipt number must be generated');
+    assert.ok(
+      fulfilled.receipt_number?.startsWith('KALVI40-'),
+      `Receipt number must start with KALVI40-, got: ${fulfilled.receipt_number}`
+    );
     assert.equal(fulfilled.email_status, 'sent', 'Email status must be marked sent');
 
-    // Verify PDF generation directly
+    // Verify PDF generation directly (with and without donor address)
     const settings = await getPlatformSettings();
     const pdfBuf = await generateReceiptPdfBuffer(fulfilled, settings);
     assert.ok(pdfBuf.subarray(0, 5).toString('utf8') === '%PDF-', 'PDF buffer must start with %PDF-');
     assert.ok(pdfBuf.length > 1000, 'PDF buffer must be non-trivial');
 
-    // Verify email body + attachment directly
+    const pdfNoAddrBuf = await generateReceiptPdfBuffer(
+      { ...fulfilled, donor: { ...fulfilled.donor, address: null } },
+      settings
+    );
+    assert.ok(
+      pdfNoAddrBuf.subarray(0, 5).toString('utf8') === '%PDF-',
+      'PDF buffer without address must start with %PDF-'
+    );
+
+    // Verify email body + both PDF attachments (Receipt PDF + 80G Certificate PDF) directly
+    let lastRawMime = '';
+    const captureTransport = nodemailer.createTransport({
+      streamTransport: true,
+      newline: 'unix',
+      buffer: true,
+    });
+    const originalSendMail = captureTransport.sendMail.bind(captureTransport);
+    captureTransport.sendMail = async (mailOptions) => {
+      const info = await originalSendMail(mailOptions);
+      lastRawMime = Buffer.isBuffer(info.message) ? info.message.toString('utf8') : '';
+      return info;
+    };
+
     const emailCheck = await sendDonationReceiptEmail({
       donation: fulfilled,
       settings,
       pdfBuffer: pdfBuf,
-      transporterOverride: streamTransport,
+      transporterOverride: captureTransport,
     });
     assert.equal(emailCheck.sent, true);
+    assert.ok(
+      lastRawMime.includes(`KALVI40_Donation_Receipt_${fulfilled.receipt_number}.pdf`),
+      'MIME email must include the generated donation receipt PDF'
+    );
+    assert.ok(
+      lastRawMime.includes('BumbleB_Trust_80G_Certificate.pdf'),
+      'MIME email must include BumbleB_Trust_80G_Certificate.pdf'
+    );
 
-    // Verify retry email keeps same receipt number (no duplicate receipt!)
-    const retried = await resendReceiptEmailOnly(fulfilled, streamTransport);
+    // Verify retry email keeps same receipt number and includes 80G certificate attachment
+    lastRawMime = '';
+    const retried = await resendReceiptEmailOnly(fulfilled, captureTransport);
     assert.equal(retried.receipt_number, fulfilled.receipt_number, 'Receipt number must not duplicate on email retry');
+    assert.ok(
+      lastRawMime.includes('BumbleB_Trust_80G_Certificate.pdf'),
+      'Resent email must also include BumbleB_Trust_80G_Certificate.pdf'
+    );
 
     // 3. Test Failed Payment
     const failOrderId = 'order_TestFailed999';
@@ -191,7 +233,24 @@ async function runTests() {
     const baseUrl = `http://127.0.0.1:${port}`;
 
     try {
-      // Missing credentials must fail cleanly with 503 (never fall back to dummy/sandbox orders)
+      // Missing address must reject with 400 validation error
+      const missingAddrOrderRes = await fetch(`${baseUrl}/api/donations/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Karthik Rajan',
+          mobile: '9876543210',
+          email: 'karthik.test@example.com',
+          amount: 500,
+          purpose: 'General Education Fund',
+          consentAccepted: true,
+        }),
+      });
+      assert.equal(missingAddrOrderRes.status, 400);
+      const missingAddrJson = await missingAddrOrderRes.json();
+      assert.ok(missingAddrJson.errors?.address, 'Missing address must trigger validation error');
+
+      // Missing credentials must fail cleanly with 422 (never fall back to dummy/sandbox orders)
       process.env.RAZORPAY_KEY_ID = '';
       process.env.RAZORPAY_KEY_SECRET = '';
       const unconfiguredOrderRes = await fetch(`${baseUrl}/api/donations/create-order`, {
@@ -201,6 +260,7 @@ async function runTests() {
           fullName: 'Karthik Rajan',
           mobile: '9876543210',
           email: 'karthik.test@example.com',
+          address: 'Chennai, Tamil Nadu',
           amount: 500,
           purpose: 'General Education Fund',
           consentAccepted: true,
@@ -418,6 +478,259 @@ async function runTests() {
         `${baseUrl}/api/receipts/${encodeURIComponent(fulfilled.receipt_number!)}/pdf`
       );
       assert.equal(blockedPdfRes.status, 403);
+
+      // Sync captured Razorpay payments (import missing & idempotent re-sync)
+      const mockCaptured = [
+        {
+          paymentId: 'pay_RzpDirectCapture001',
+          orderId: 'order_RzpDirectCapture001',
+          amount: 1500,
+          currency: 'INR',
+          status: 'captured',
+          captured: true,
+          method: 'upi',
+          methodDetails: 'donor@okicici',
+          donorName: 'Priya Sundar',
+          email: 'priya.test@example.com',
+          contact: '+919876501234',
+          purpose: 'Student Learning Kits & Books',
+          createdAt: new Date().toISOString(),
+          linkedDonationId: null,
+          linkedReceiptNumber: null,
+          linkedPaymentStatus: null,
+        },
+      ];
+      const firstSync = await syncCapturedRazorpayPayments({
+        importMissing: true,
+        sendEmailForImported: false,
+        capturedOverride: mockCaptured,
+      });
+      assert.equal(firstSync.importedCount, 1);
+      assert.ok(firstSync.payments[0]?.linkedReceiptNumber?.startsWith('KALVI40-'));
+      assert.equal(firstSync.payments[0]?.donorName, 'Priya Sundar');
+
+      const secondSync = await syncCapturedRazorpayPayments({
+        importMissing: true,
+        sendEmailForImported: false,
+        capturedOverride: mockCaptured,
+      });
+      assert.equal(secondSync.importedCount, 0, 'Repeated Razorpay sync must be idempotent');
+      assert.equal(
+        secondSync.payments[0]?.linkedReceiptNumber,
+        firstSync.payments[0]?.linkedReceiptNumber
+      );
+
+      // 6. Test Configurable PAN Threshold & Mandatory PAN Enforcement Above Amount
+      const saveThresholdRes = await fetch(`${baseUrl}/api/admin/settings`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${setupJson.token}`,
+        },
+        body: JSON.stringify({
+          ...settings,
+          pan_field_mode: 'optional',
+          pan_mandatory_above_amount: 2000,
+        }),
+      });
+      assert.equal(saveThresholdRes.status, 200);
+      const saveThresholdJson = await saveThresholdRes.json();
+      assert.equal(saveThresholdJson.settings.pan_mandatory_above_amount, 2000);
+
+      // Above ₹2000 without PAN -> must reject with 400 errors.panNumber
+      const aboveThresholdNoPan = await fetch(`${baseUrl}/api/donations/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Karthik Rajan',
+          mobile: '9876543210',
+          email: 'karthik.test@example.com',
+          address: 'Chennai, Tamil Nadu',
+          amount: 2500,
+          purpose: 'General Education Fund',
+          consentAccepted: true,
+        }),
+      });
+      assert.equal(aboveThresholdNoPan.status, 400);
+      const aboveThresholdJson = await aboveThresholdNoPan.json();
+      assert.ok(
+        aboveThresholdJson.errors?.panNumber,
+        'PAN must be mandatory when donation exceeds pan_mandatory_above_amount'
+      );
+
+      // At/below ₹2000 without PAN -> passes input validation (reaches Razorpay order step; unconfigure keys to verify 422 instead of 400)
+      process.env.RAZORPAY_KEY_ID = '';
+      process.env.RAZORPAY_KEY_SECRET = '';
+      const belowThresholdNoPan = await fetch(`${baseUrl}/api/donations/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Karthik Rajan',
+          mobile: '9876543210',
+          email: 'karthik.test@example.com',
+          address: 'Chennai, Tamil Nadu',
+          amount: 1500,
+          purpose: 'General Education Fund',
+          consentAccepted: true,
+        }),
+      });
+      assert.equal(belowThresholdNoPan.status, 422);
+
+      // Even if pan_field_mode was saved as 'required' alongside pan_mandatory_above_amount: 2000, threshold governs
+      await fetch(`${baseUrl}/api/admin/settings`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${setupJson.token}`,
+        },
+        body: JSON.stringify({
+          ...settings,
+          pan_field_mode: 'required',
+          pan_mandatory_above_amount: 2000,
+        }),
+      });
+      const belowWithReqAndThreshold = await fetch(`${baseUrl}/api/donations/create-order`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fullName: 'Karthik Rajan',
+          mobile: '9876543210',
+          email: 'karthik.test@example.com',
+          address: 'Chennai, Tamil Nadu',
+          amount: 1000,
+          purpose: 'General Education Fund',
+          consentAccepted: true,
+        }),
+      });
+      assert.equal(belowWithReqAndThreshold.status, 422, 'PAN must remain optional at/below configured threshold');
+
+      // 7. Test Admin User Management (Donors Directory + Edit Donor + Create/Login/Delete Admin)
+      const usersRes = await fetch(`${baseUrl}/api/admin/users`, {
+        headers: { Authorization: `Bearer ${setupJson.token}` },
+      });
+      assert.equal(usersRes.status, 200);
+      const usersJson = await usersRes.json();
+      assert.ok(Array.isArray(usersJson.donors) && usersJson.donors.length >= 1);
+      assert.ok(Array.isArray(usersJson.admins) && usersJson.admins.length === 1);
+      assert.equal(
+        JSON.stringify(usersJson).includes('password_hash'),
+        false,
+        'Admin user responses must never leak password_hash'
+      );
+
+      const updateDonorRes = await fetch(
+        `${baseUrl}/api/admin/users/donors/${encodeURIComponent(donor.id)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${setupJson.token}`,
+          },
+          body: JSON.stringify({
+            full_name: 'Karthik Rajan Updated',
+            mobile: '9876543210',
+            email: 'karthik.test@example.com',
+            pan_number: 'ABCDE1234F',
+            address: '42 Anna Salai, Chennai - 600002',
+          }),
+        }
+      );
+      assert.equal(updateDonorRes.status, 200);
+      const updateDonorJson = await updateDonorRes.json();
+      assert.equal(updateDonorJson.donor.address, '42 Anna Salai, Chennai - 600002');
+
+      const createAdminRes = await fetch(`${baseUrl}/api/admin/users/admins`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${setupJson.token}`,
+        },
+        body: JSON.stringify({
+          email: 'coordinator@kalvi40.org',
+          password: 'CoordinatorPass123!',
+          role: 'admin',
+        }),
+      });
+      assert.equal(createAdminRes.status, 201);
+      const createAdminJson = await createAdminRes.json();
+      assert.equal(createAdminJson.admin.email, 'coordinator@kalvi40.org');
+
+      // New admin can sign in immediately
+      const newAdminLoginRes = await fetch(`${baseUrl}/api/admin/auth/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email: 'coordinator@kalvi40.org',
+          password: 'CoordinatorPass123!',
+        }),
+      });
+      assert.equal(newAdminLoginRes.status, 200);
+      const newAdminLoginJson = await newAdminLoginRes.json();
+      assert.ok(newAdminLoginJson.token);
+
+      // Cannot delete own active admin account
+      const selfDeleteRes = await fetch(
+        `${baseUrl}/api/admin/users/admins/${encodeURIComponent(createAdminJson.admin.id)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${newAdminLoginJson.token}` },
+        }
+      );
+      assert.equal(selfDeleteRes.status, 400);
+
+      // Primary admin can delete secondary admin account
+      const deleteAdminRes = await fetch(
+        `${baseUrl}/api/admin/users/admins/${encodeURIComponent(createAdminJson.admin.id)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${setupJson.token}` },
+        }
+      );
+      assert.equal(deleteAdminRes.status, 200);
+
+      // 8. Test Donation Edit (PATCH /api/admin/donations/:id) & Unsent Email Filtering
+      const editDonationRes = await fetch(
+        `${baseUrl}/api/admin/donations/${encodeURIComponent(fulfilled.id)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${setupJson.token}`,
+          },
+          body: JSON.stringify({
+            full_name: 'Karthik Rajan Edited',
+            mobile: '9876543210',
+            email: 'karthik.test@example.com',
+            pan_number: 'ABCDE1234F',
+            address: '108 OMR Road, Sholinganallur, Chennai - 600119',
+            purpose: 'School Infrastructure Support',
+          }),
+        }
+      );
+      assert.equal(editDonationRes.status, 200);
+      const editDonationJson = await editDonationRes.json();
+      assert.equal(editDonationJson.donation.purpose, 'School Infrastructure Support');
+      assert.equal(
+        editDonationJson.donation.donor.address,
+        '108 OMR Road, Sholinganallur, Chennai - 600119'
+      );
+
+      // Imported Razorpay payment (email_status: 'pending') must appear in unsent filter and count
+      const unsentFilterRes = await fetch(
+        `${baseUrl}/api/admin/donations?status=paid&emailStatus=unsent`,
+        {
+          headers: { Authorization: `Bearer ${setupJson.token}` },
+        }
+      );
+      assert.equal(unsentFilterRes.status, 200);
+      const unsentFilterJson = await unsentFilterRes.json();
+      assert.ok(unsentFilterJson.unsentPaidEmailCount >= 1);
+      assert.ok(
+        unsentFilterJson.donations.some(
+          (d: { payment_status: string; email_status: string }) =>
+            d.payment_status === 'paid' && d.email_status !== 'sent'
+        )
+      );
     } finally {
       server.close();
     }

@@ -15,6 +15,7 @@ import type {
   DashboardStats,
   DonationWithDonor,
   PaymentWebhookEvent,
+  RazorpayCapturedPayment,
   RazorpayStatusSummary,
 } from '../../types.ts';
 
@@ -23,11 +24,14 @@ export function AdminDashboardPage({ token }: { token: string }) {
   const { showToast } = useToast();
   const [loading, setLoading] = useState(true);
   const [testingConn, setTestingConn] = useState(false);
+  const [syncingPayments, setSyncingPayments] = useState(false);
   const [error, setError] = useState('');
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [recentDonations, setRecentDonations] = useState<DonationWithDonor[]>([]);
   const [webhookEvents, setWebhookEvents] = useState<PaymentWebhookEvent[]>([]);
   const [razorpayStatus, setRazorpayStatus] = useState<RazorpayStatusSummary | null>(null);
+  const [capturedPayments, setCapturedPayments] = useState<RazorpayCapturedPayment[]>([]);
+  const [capturedPaymentsError, setCapturedPaymentsError] = useState<string | null>(null);
 
   const loadData = async () => {
     setLoading(true);
@@ -42,10 +46,38 @@ export function AdminDashboardPage({ token }: { token: string }) {
       setRecentDonations(data.recentDonations ?? []);
       setWebhookEvents(data.webhookEvents ?? []);
       setRazorpayStatus(data.razorpayStatus ?? null);
+      setCapturedPayments(data.capturedPayments ?? []);
+      setCapturedPaymentsError(data.capturedPaymentsError ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load dashboard.');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleSyncCapturedPayments = async () => {
+    setSyncingPayments(true);
+    try {
+      const res = await fetch('/api/admin/razorpay/sync', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to sync Razorpay payments.');
+      const totalSynced = (data.reconciledPendingCount ?? 0) + (data.importedCount ?? 0);
+      if (totalSynced > 0) {
+        showToast(
+          'success',
+          `Synced ${totalSynced} captured payment${totalSynced === 1 ? '' : 's'} from Razorpay.`
+        );
+      } else {
+        showToast('info', 'All captured Razorpay payments are already recorded.');
+      }
+      await loadData();
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Razorpay sync failed.');
+    } finally {
+      setSyncingPayments(false);
     }
   };
 
@@ -157,6 +189,32 @@ export function AdminDashboardPage({ token }: { token: string }) {
           </button>
         </div>
       </div>
+
+      {/* Unsent Receipt Emails Alert */}
+      {(stats?.unsentEmailsCount ?? 0) > 0 && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-5 py-3.5 flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-start sm:items-center gap-2.5 text-xs sm:text-sm text-amber-950">
+            <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0" />
+            <span>
+              <strong>
+                {stats?.unsentEmailsCount} paid donation
+                {stats?.unsentEmailsCount === 1 ? '' : 's'}
+              </strong>{' '}
+              did not receive the receipt email.
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => navigate('/admin/donations?emailStatus=unsent')}
+            className="px-3.5 py-1.5 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] text-xs font-semibold text-white whitespace-nowrap"
+          >
+            View &amp; Send Emails
+          </button>
+        </div>
+      )}
 
       {/* Razorpay Integration Status Card */}
       {razorpayStatus && (
@@ -288,6 +346,105 @@ export function AdminDashboardPage({ token }: { token: string }) {
         ))}
       </div>
 
+      {/* Live Razorpay Captured Payments (Who All Paid in Razorpay) */}
+      <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="font-display font-semibold text-base text-[#0F2D5C]">
+              Razorpay Captured Payments
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Live list of donors whose payments are captured in Razorpay ({capturedPayments.length}{' '}
+              total
+              {capturedPayments.filter((p) => !p.linkedDonationId).length > 0
+                ? `, ${capturedPayments.filter((p) => !p.linkedDonationId).length} unsynced`
+                : ''}
+              )
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={syncingPayments}
+            onClick={handleSyncCapturedPayments}
+            className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#EA580C] hover:bg-[#C2410C] disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncingPayments ? 'animate-spin' : ''}`} />
+            <span>{syncingPayments ? 'Syncing...' : 'Sync Captured Payments'}</span>
+          </button>
+        </div>
+
+        {capturedPaymentsError ? (
+          <div className="p-6 text-xs text-amber-800 bg-amber-50">{capturedPaymentsError}</div>
+        ) : capturedPayments.length === 0 ? (
+          <div className="p-10 text-center text-sm text-slate-500">
+            No captured payments found in Razorpay for the active API keys yet.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-sm">
+              <thead className="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-600">
+                <tr>
+                  <th className="px-4 py-3 whitespace-nowrap">Donor / Payer</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Contact</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Method &amp; Details</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Payment / Order ID</th>
+                  <th className="px-4 py-3 text-right whitespace-nowrap">Amount</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Receipt</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Captured At</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {capturedPayments.map((p) => (
+                  <tr key={p.paymentId} className="hover:bg-slate-50/70">
+                    <td className="px-4 py-3">
+                      <p className="font-medium text-slate-900">{p.donorName}</p>
+                      <p className="text-xs text-slate-500">{p.purpose}</p>
+                    </td>
+                    <td className="px-4 py-3 text-xs">
+                      <p className="text-slate-800">{p.email || '—'}</p>
+                      <p className="font-mono text-slate-500">{p.contact || '—'}</p>
+                    </td>
+                    <td className="px-4 py-3 text-xs">
+                      <span className="font-mono font-semibold uppercase text-slate-800">
+                        {p.method || '—'}
+                      </span>
+                      {p.methodDetails && (
+                        <p className="font-mono text-slate-500">{p.methodDetails}</p>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs">
+                      <p className="text-slate-900">{p.paymentId}</p>
+                      <p className="text-slate-500">{p.orderId || 'Direct Payment'}</p>
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap">
+                      ₹{formatINR(p.amount)}
+                    </td>
+                    <td className="px-4 py-3 text-xs whitespace-nowrap">
+                      {p.linkedReceiptNumber ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            navigate(`/receipt/${encodeURIComponent(p.linkedReceiptNumber!)}`)
+                          }
+                          className="font-mono font-semibold text-[#1D4ED8] hover:underline"
+                        >
+                          {p.linkedReceiptNumber}
+                        </button>
+                      ) : (
+                        <span className="font-semibold text-amber-700">Not Synced</span>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
+                      {new Date(p.createdAt).toLocaleString('en-IN')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {/* Transaction History */}
       <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
         <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
@@ -353,17 +510,27 @@ export function AdminDashboardPage({ token }: { token: string }) {
                       </span>
                     </td>
                     <td className="px-4 py-3 whitespace-nowrap">
-                      <span
-                        className={`text-xs font-semibold ${
-                          d.email_status === 'sent'
-                            ? 'text-emerald-700'
-                            : d.email_status === 'failed'
-                              ? 'text-red-700'
-                              : 'text-slate-500'
-                        }`}
-                      >
-                        {d.email_status.toUpperCase()}
-                      </span>
+                      {d.payment_status !== 'paid' ? (
+                        <span className="text-xs text-slate-400">—</span>
+                      ) : d.email_status === 'sent' ? (
+                        <span className="text-xs font-semibold text-emerald-700">SENT</span>
+                      ) : d.email_status === 'failed' ? (
+                        <div className="max-w-[200px]">
+                          <span className="text-xs font-semibold text-red-700">
+                            NOT SENT · FAILED
+                          </span>
+                          {d.last_email_error && (
+                            <p
+                              className="text-[11px] text-red-600 truncate"
+                              title={d.last_email_error}
+                            >
+                              {d.last_email_error}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-xs font-semibold text-amber-800">NOT SENT</span>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-600 tabular-nums whitespace-nowrap">
                       {new Date(d.paid_at ?? d.created_at).toLocaleDateString('en-IN')}

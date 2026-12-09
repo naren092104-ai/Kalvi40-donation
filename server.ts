@@ -9,28 +9,40 @@ import {
   authenticateAdmin,
   claimInitialAdmin,
   getAdminAuthStatus,
+  hashPassword,
+  isEnvAdminConfigured,
   requireAdmin,
   verifyAdminToken,
   type AuthenticatedAdminRequest,
 } from './src/server/auth.ts';
 import {
   claimWebhookEventIdempotent,
+  createAdminUser,
   createPendingDonation,
+  deleteAdminUserById,
   getDashboardStats,
   getDatabaseMode,
   getDonationWithDonorById,
   getDonationWithDonorByOrderId,
   getDonationWithDonorByReceiptNumber,
   getPlatformSettings,
+  listAdminUsers,
   listDonationsForAdmin,
+  listDonorsWithSummary,
   listWebhookEvents,
   markDonationFailedIfPending,
+  updateDonationPurposeById,
+  updateDonorById,
   updatePlatformSettings,
   updateWebhookEventStatus,
   upsertDonor,
 } from './src/server/db.ts';
 import { isEmailConfigured } from './src/server/email.ts';
-import { fulfillVerifiedDonation, resendReceiptEmailOnly } from './src/server/fulfillment.ts';
+import {
+  fulfillVerifiedDonation,
+  resendReceiptEmailOnly,
+  syncCapturedRazorpayPayments,
+} from './src/server/fulfillment.ts';
 import { generateReceiptPdfBuffer } from './src/server/pdf.ts';
 import {
   createRazorpayOrder,
@@ -45,6 +57,9 @@ import {
   verifyRazorpayWebhookSignature,
 } from './src/server/razorpay.ts';
 import {
+  isValidEmail,
+  isValidMobile,
+  isValidPan,
   normalizeMobile,
   normalizePan,
   sanitizeCsvCell,
@@ -251,6 +266,7 @@ export function createApiApp() {
         minAmount: settings.min_donation_amount,
         maxAmount: settings.max_donation_amount,
         panMode: settings.pan_field_mode,
+        panMandatoryAboveAmount: settings.pan_mandatory_above_amount,
       });
 
       if (Object.keys(errors).length > 0) {
@@ -269,9 +285,19 @@ export function createApiApp() {
         return;
       }
 
+      const panThreshold =
+        settings.pan_mandatory_above_amount !== null &&
+        settings.pan_mandatory_above_amount !== undefined &&
+        Number(settings.pan_mandatory_above_amount) > 0
+          ? Number(settings.pan_mandatory_above_amount)
+          : null;
+      const panVisibleForOrder =
+        settings.pan_field_mode !== 'hidden' ||
+        (panThreshold !== null && input.amount > panThreshold);
+
       const normalizedMobile = normalizeMobile(input.mobile);
       const normalizedPan =
-        settings.pan_field_mode !== 'hidden' && input.panNumber?.trim()
+        panVisibleForOrder && input.panNumber?.trim()
           ? normalizePan(input.panNumber)
           : null;
 
@@ -569,6 +595,21 @@ export function createApiApp() {
   // 10. Protected Admin Routes
   app.get('/api/admin/dashboard', requireAdmin, async (_req: Request, res: Response) => {
     try {
+      let capturedPayments: Awaited<ReturnType<typeof syncCapturedRazorpayPayments>>['payments'] = [];
+      let capturedPaymentsError: string | null = null;
+
+      if (isRazorpayConfigured()) {
+        try {
+          const syncRes = await syncCapturedRazorpayPayments({ importMissing: false, count: 50 });
+          capturedPayments = syncRes.payments;
+        } catch (rzErr) {
+          capturedPaymentsError = extractRazorpayErrorMessage(
+            rzErr,
+            'Unable to load captured payments from Razorpay.'
+          );
+        }
+      }
+
       const [stats, recentDonations, webhookEvents, databaseMode, razorpayStatus] =
         await Promise.all([
           getDashboardStats(),
@@ -577,11 +618,14 @@ export function createApiApp() {
           getDatabaseMode(),
           verifyRazorpayConnection(),
         ]);
+
       res.json({
         stats,
         recentDonations: recentDonations.slice(0, 12),
         webhookEvents,
         razorpayStatus,
+        capturedPayments,
+        capturedPaymentsError,
         integrations: {
           razorpayConfigured: isRazorpayConfigured(),
           razorpayMode: getRazorpayMode(),
@@ -592,6 +636,48 @@ export function createApiApp() {
     } catch (err) {
       console.error('Admin dashboard error:', err);
       res.status(500).json({ error: 'Failed to load dashboard metrics.' });
+    }
+  });
+
+  app.get('/api/admin/razorpay/captured-payments', requireAdmin, async (_req: Request, res: Response) => {
+    try {
+      if (!isRazorpayConfigured()) {
+        res.json({ payments: [], unlinkedCount: 0, error: 'Razorpay is not configured.' });
+        return;
+      }
+      const syncRes = await syncCapturedRazorpayPayments({ importMissing: false, count: 100 });
+      const unlinkedCount = syncRes.payments.filter((p) => !p.linkedDonationId).length;
+      res.json({
+        payments: syncRes.payments,
+        unlinkedCount,
+        reconciledPendingCount: syncRes.reconciledPendingCount,
+      });
+    } catch (err) {
+      const msg = extractRazorpayErrorMessage(err, 'Failed to load captured payments from Razorpay.');
+      res.status(422).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/razorpay/sync', requireAdmin, async (_req: Request, res: Response) => {
+    try {
+      if (!isRazorpayConfigured()) {
+        res.status(422).json({ error: 'Razorpay credentials are not configured on the server.' });
+        return;
+      }
+      const syncRes = await syncCapturedRazorpayPayments({
+        importMissing: true,
+        sendEmailForImported: false,
+        count: 100,
+      });
+      res.json({
+        reconciledPendingCount: syncRes.reconciledPendingCount,
+        importedCount: syncRes.importedCount,
+        totalCapturedCount: syncRes.payments.length,
+        payments: syncRes.payments,
+      });
+    } catch (err) {
+      const msg = extractRazorpayErrorMessage(err, 'Failed to sync Razorpay captured payments.');
+      res.status(422).json({ error: msg });
     }
   });
 
@@ -607,16 +693,88 @@ export function createApiApp() {
 
   app.get('/api/admin/donations', requireAdmin, async (req: Request, res: Response) => {
     try {
-      const list = await listDonationsForAdmin({
-        search: typeof req.query.search === 'string' ? req.query.search : undefined,
-        status: typeof req.query.status === 'string' ? req.query.status : undefined,
-        fromDate: typeof req.query.fromDate === 'string' ? req.query.fromDate : undefined,
-        toDate: typeof req.query.toDate === 'string' ? req.query.toDate : undefined,
-      });
-      res.json({ donations: list });
+      const [list, allPaid] = await Promise.all([
+        listDonationsForAdmin({
+          search: typeof req.query.search === 'string' ? req.query.search : undefined,
+          status: typeof req.query.status === 'string' ? req.query.status : undefined,
+          emailStatus:
+            typeof req.query.emailStatus === 'string' ? req.query.emailStatus : undefined,
+          fromDate: typeof req.query.fromDate === 'string' ? req.query.fromDate : undefined,
+          toDate: typeof req.query.toDate === 'string' ? req.query.toDate : undefined,
+        }),
+        listDonationsForAdmin({ status: 'paid', emailStatus: 'unsent' }),
+      ]);
+      res.json({ donations: list, unsentPaidEmailCount: allPaid.length });
     } catch (err) {
       console.error('Admin donations list error:', err);
       res.status(500).json({ error: 'Failed to load donations.' });
+    }
+  });
+
+  app.patch('/api/admin/donations/:id', requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const donationId = String(req.params.id);
+      const existing = await getDonationWithDonorById(donationId);
+      if (!existing) {
+        res.status(404).json({ error: 'Donation not found.' });
+        return;
+      }
+
+      const body = (req.body ?? {}) as {
+        full_name?: string;
+        mobile?: string;
+        email?: string;
+        pan_number?: string | null;
+        address?: string | null;
+        purpose?: string;
+      };
+
+      const fullName = String(body.full_name ?? '').trim();
+      const mobile = normalizeMobile(String(body.mobile ?? ''));
+      const email = String(body.email ?? '').trim().toLowerCase();
+      const panRaw = body.pan_number ? normalizePan(String(body.pan_number)) : '';
+      const address = body.address ? String(body.address).trim() : '';
+      const purpose = String(body.purpose ?? '').trim();
+
+      if (fullName.length < 2 || fullName.length > 120) {
+        res.status(400).json({ error: 'Donor full name must be between 2 and 120 characters.' });
+        return;
+      }
+      if (!isValidMobile(mobile)) {
+        res.status(400).json({ error: 'Please provide a valid 10-digit Indian mobile number.' });
+        return;
+      }
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Please provide a valid email address.' });
+        return;
+      }
+      if (panRaw && !isValidPan(panRaw)) {
+        res.status(400).json({ error: 'Invalid PAN format (expected e.g. ABCDE1234F).' });
+        return;
+      }
+      if (!address || address.length < 5 || address.length > 350) {
+        res.status(400).json({ error: 'Donor address must be between 5 and 350 characters.' });
+        return;
+      }
+      if (purpose.length < 2 || purpose.length > 150) {
+        res.status(400).json({ error: 'Donation purpose must be between 2 and 150 characters.' });
+        return;
+      }
+
+      await updateDonorById(existing.donor_id, {
+        full_name: fullName,
+        mobile,
+        email,
+        pan_number: panRaw || null,
+        address,
+      });
+      await updateDonationPurposeById(donationId, purpose);
+
+      const refreshed = await getDonationWithDonorById(donationId);
+      res.json({ donation: refreshed });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update donation details.';
+      res.status(400).json({ error: msg });
     }
   });
 
@@ -625,6 +783,8 @@ export function createApiApp() {
       const list = await listDonationsForAdmin({
         search: typeof req.query.search === 'string' ? req.query.search : undefined,
         status: typeof req.query.status === 'string' ? req.query.status : undefined,
+        emailStatus:
+          typeof req.query.emailStatus === 'string' ? req.query.emailStatus : undefined,
         fromDate: typeof req.query.fromDate === 'string' ? req.query.fromDate : undefined,
         toDate: typeof req.query.toDate === 'string' ? req.query.toDate : undefined,
       });
@@ -755,6 +915,23 @@ export function createApiApp() {
         return;
       }
 
+      const rawPanThreshold = body.pan_mandatory_above_amount;
+      let panThreshold: number | null = null;
+      if (
+        rawPanThreshold !== null &&
+        rawPanThreshold !== undefined &&
+        String(rawPanThreshold).trim() !== ''
+      ) {
+        const parsedThreshold = Number(rawPanThreshold);
+        if (!Number.isFinite(parsedThreshold) || parsedThreshold < 1 || parsedThreshold > 10000000) {
+          res.status(400).json({
+            error: 'PAN mandatory threshold amount must be between ₹1 and ₹1,00,00,000 (or left blank).',
+          });
+          return;
+        }
+        panThreshold = parsedThreshold;
+      }
+
       const customLogo = String(body.custom_logo_data_url ?? '');
       if (
         customLogo &&
@@ -785,6 +962,7 @@ export function createApiApp() {
         support_phone: String(body.support_phone ?? '').trim(),
         custom_logo_data_url: customLogo.trim(),
         pan_field_mode: panMode ?? 'optional',
+        pan_mandatory_above_amount: panThreshold,
         min_donation_amount: minAmount,
         max_donation_amount: maxAmount,
         impact_students_supported: String(body.impact_students_supported ?? '').trim(),
@@ -799,6 +977,141 @@ export function createApiApp() {
       res.status(500).json({ error: 'Failed to save settings.' });
     }
   });
+
+  // 11. Admin User Management Routes (Donors & Admin Accounts)
+  app.get('/api/admin/users', requireAdmin, async (req: AuthenticatedAdminRequest, res: Response) => {
+    try {
+      const [donors, admins] = await Promise.all([
+        listDonorsWithSummary(),
+        listAdminUsers(),
+      ]);
+      res.json({
+        donors,
+        admins,
+        currentAdminEmail: req.admin?.email ?? '',
+        envAdminConfigured: isEnvAdminConfigured(),
+        envAdminEmail: process.env.ADMIN_EMAIL?.trim().toLowerCase() || null,
+      });
+    } catch (err) {
+      console.error('Admin users list error:', err);
+      res.status(500).json({ error: 'Failed to load user management records.' });
+    }
+  });
+
+  app.patch('/api/admin/users/donors/:id', requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const donorId = String(req.params.id);
+      const body = (req.body ?? {}) as {
+        full_name?: string;
+        mobile?: string;
+        email?: string;
+        pan_number?: string | null;
+        address?: string | null;
+      };
+
+      const fullName = String(body.full_name ?? '').trim();
+      const mobile = normalizeMobile(String(body.mobile ?? ''));
+      const email = String(body.email ?? '').trim().toLowerCase();
+      const panRaw = body.pan_number ? normalizePan(String(body.pan_number)) : '';
+      const address = body.address ? String(body.address).trim() : '';
+
+      if (fullName.length < 2 || fullName.length > 120) {
+        res.status(400).json({ error: 'Donor full name must be between 2 and 120 characters.' });
+        return;
+      }
+      if (!isValidMobile(mobile)) {
+        res.status(400).json({ error: 'Please provide a valid 10-digit Indian mobile number.' });
+        return;
+      }
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Please provide a valid email address.' });
+        return;
+      }
+      if (panRaw && !isValidPan(panRaw)) {
+        res.status(400).json({ error: 'Invalid PAN format (expected e.g. ABCDE1234F).' });
+        return;
+      }
+      if (!address || address.length < 5 || address.length > 350) {
+        res.status(400).json({ error: 'Donor address must be between 5 and 350 characters.' });
+        return;
+      }
+
+      const updated = await updateDonorById(donorId, {
+        full_name: fullName,
+        mobile,
+        email,
+        pan_number: panRaw || null,
+        address,
+      });
+      if (!updated) {
+        res.status(404).json({ error: 'Donor not found.' });
+        return;
+      }
+      res.json({ donor: updated });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to update donor.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/admin/users/admins', requireAdmin, async (req: Request, res: Response) => {
+    try {
+      const body = (req.body ?? {}) as {
+        email?: string;
+        password?: string;
+        role?: string;
+      };
+      const email = String(body.email ?? '').trim().toLowerCase();
+      const password = String(body.password ?? '');
+      const role = body.role === 'super_admin' ? 'super_admin' : 'admin';
+
+      if (!isValidEmail(email)) {
+        res.status(400).json({ error: 'Please provide a valid admin email address.' });
+        return;
+      }
+      if (password.length < 8) {
+        res.status(400).json({ error: 'Admin password must be at least 8 characters long.' });
+        return;
+      }
+
+      const password_hash = hashPassword(password);
+      const admin = await createAdminUser({ email, role, password_hash });
+      res.status(201).json({ admin });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to create admin user.';
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.delete(
+    '/api/admin/users/admins/:id',
+    requireAdmin,
+    async (req: AuthenticatedAdminRequest, res: Response) => {
+      try {
+        const adminId = String(req.params.id);
+        const admins = await listAdminUsers();
+        const target = admins.find((a) => a.id === adminId);
+        if (!target) {
+          res.status(404).json({ error: 'Admin user not found.' });
+          return;
+        }
+        if (target.email.toLowerCase() === req.admin?.email?.toLowerCase()) {
+          res.status(400).json({ error: 'You cannot delete your own active admin account.' });
+          return;
+        }
+        if (!isEnvAdminConfigured() && admins.length <= 1) {
+          res.status(400).json({ error: 'Cannot delete the last remaining admin account.' });
+          return;
+        }
+
+        await deleteAdminUserById(adminId);
+        res.json({ deleted: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Failed to delete admin user.';
+        res.status(400).json({ error: msg });
+      }
+    }
+  );
 
   return app;
 }

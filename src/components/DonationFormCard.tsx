@@ -99,11 +99,26 @@ export function DonationFormCard({
   const displayAmount =
     Number.isFinite(numericAmount) && numericAmount > 0 ? formatINR(numericAmount) : null;
 
+  const panThreshold =
+    settings.pan_mandatory_above_amount !== null &&
+    settings.pan_mandatory_above_amount !== undefined &&
+    Number(settings.pan_mandatory_above_amount) > 0
+      ? Number(settings.pan_mandatory_above_amount)
+      : null;
+  const isPanRequiredByAmount =
+    panThreshold !== null && Number.isFinite(numericAmount) && numericAmount > panThreshold;
+  const effectivePanRequired =
+    panThreshold !== null ? isPanRequiredByAmount : settings.pan_field_mode === 'required';
+  const showPanField = settings.pan_field_mode !== 'hidden' || isPanRequiredByAmount;
+
   const handleSelectSuggested = (amt: number) => {
     setAmountInput(String(amt));
     setErrors((prev) => {
       const next = { ...prev };
       delete next.amount;
+      if (panThreshold !== null && amt <= panThreshold) {
+        delete next.panNumber;
+      }
       return next;
     });
   };
@@ -127,6 +142,7 @@ export function DonationFormCard({
       minAmount: settings.min_donation_amount,
       maxAmount: settings.max_donation_amount,
       panMode: settings.pan_field_mode,
+      panMandatoryAboveAmount: settings.pan_mandatory_above_amount,
     });
 
     if (Object.keys(clientErrors).length > 0) {
@@ -425,7 +441,19 @@ export function DonationFormCard({
                 max={settings.max_donation_amount}
                 step="1"
                 value={amountInput}
-                onChange={(e) => setAmountInput(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setAmountInput(val);
+                  const num = Number(val);
+                  if (panThreshold !== null && Number.isFinite(num) && num <= panThreshold) {
+                    setErrors((prev) => {
+                      if (!prev.panNumber) return prev;
+                      const next = { ...prev };
+                      delete next.panNumber;
+                      return next;
+                    });
+                  }
+                }}
                 placeholder="Enter amount"
                 aria-label="Custom donation amount in INR"
                 className={`w-full h-11 pl-8 pr-14 rounded-lg border text-base font-bold tabular-nums text-[#0F2D5C] bg-[#F8FAFC] focus:bg-white focus:outline-none focus:ring-2 focus:ring-[#1D4ED8] transition-colors ${
@@ -508,7 +536,7 @@ export function DonationFormCard({
 
             <div
               className={`grid grid-cols-1 ${
-                settings.pan_field_mode !== 'hidden' ? 'sm:grid-cols-2' : ''
+                showPanField ? 'sm:grid-cols-2' : ''
               } gap-3.5`}
             >
               <div>
@@ -533,11 +561,11 @@ export function DonationFormCard({
                 {errors.email && <p className="mt-1 text-xs text-red-600">{errors.email}</p>}
               </div>
 
-              {settings.pan_field_mode !== 'hidden' && (
+              {showPanField && (
                 <div>
                   <label htmlFor="donor-pan" className="block text-xs font-semibold text-slate-800 mb-1.5">
                     PAN Number{' '}
-                    {settings.pan_field_mode === 'required' ? (
+                    {effectivePanRequired ? (
                       <span className="text-red-600">*</span>
                     ) : (
                       <span className="text-slate-400 font-normal">(Optional)</span>
@@ -548,6 +576,7 @@ export function DonationFormCard({
                     <input
                       id="donor-pan"
                       type="text"
+                      required={effectivePanRequired}
                       maxLength={10}
                       value={panNumber}
                       onChange={(e) => setPanNumber(e.target.value.toUpperCase())}
@@ -557,6 +586,17 @@ export function DonationFormCard({
                       }`}
                     />
                   </div>
+                  {isPanRequiredByAmount && !errors.panNumber && panThreshold !== null && (
+                    <p className="mt-1 text-[11px] font-medium text-[#0F2D5C]">
+                      Mandatory for donations above ₹{formatINR(panThreshold)}.
+                    </p>
+                  )}
+                  {!isPanRequiredByAmount && !errors.panNumber && panThreshold !== null && (
+                    <p className="mt-1 text-[11px] text-slate-500">
+                      Optional up to ₹{formatINR(panThreshold)} · Mandatory above ₹
+                      {formatINR(panThreshold)}.
+                    </p>
+                  )}
                   {errors.panNumber && (
                     <p className="mt-1 text-xs text-red-600">{errors.panNumber}</p>
                   )}
@@ -566,17 +606,20 @@ export function DonationFormCard({
 
             <div>
               <label htmlFor="donor-address" className="block text-xs font-semibold text-slate-800 mb-1.5">
-                Address <span className="text-slate-400 font-normal">(Optional · for receipt)</span>
+                Address <span className="text-red-600">*</span>
               </label>
               <div className="relative">
-                <MapPin className="w-4 h-4 text-slate-400 absolute left-3 top-3 pointer-events-none" />
+                <MapPin className="w-4 h-4 text-[#1D4ED8]/70 absolute left-3 top-3 pointer-events-none" />
                 <textarea
                   id="donor-address"
                   rows={2}
+                  required
                   value={address}
                   onChange={(e) => setAddress(e.target.value)}
-                  placeholder="Street, City, State, PIN Code"
-                  className="w-full pl-9 pr-3.5 py-2 rounded-lg border border-slate-200 text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#1D4ED8]"
+                  placeholder="Door No., Street, City, State, PIN Code"
+                  className={`w-full pl-9 pr-3.5 py-2 rounded-lg border text-sm text-slate-900 focus:outline-none focus:ring-2 focus:ring-[#1D4ED8] ${
+                    errors.address ? 'border-red-400 bg-red-50/30' : 'border-slate-200'
+                  }`}
                 />
               </div>
               {errors.address && <p className="mt-1 text-xs text-red-600">{errors.address}</p>}

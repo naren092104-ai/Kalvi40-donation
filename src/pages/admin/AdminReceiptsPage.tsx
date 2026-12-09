@@ -128,17 +128,30 @@ export function AdminReceiptsPage({ token }: { token: string }) {
                       ₹{formatINR(r.amount)}
                     </td>
                     <td className="px-4 py-3">
-                      <span
-                        className={`text-xs font-semibold ${
-                          r.email_status === 'sent'
-                            ? 'text-emerald-700'
-                            : r.email_status === 'failed'
-                              ? 'text-red-700'
-                              : 'text-slate-500'
-                        }`}
-                      >
-                        {r.email_status.toUpperCase()}
-                      </span>
+                      {r.email_status === 'sent' ? (
+                        <span className="text-xs font-semibold text-emerald-700">SENT</span>
+                      ) : r.email_status === 'failed' ? (
+                        <div className="max-w-[220px]">
+                          <span className="text-xs font-semibold text-red-700">
+                            NOT SENT · FAILED
+                          </span>
+                          {r.last_email_error && (
+                            <p
+                              className="text-[11px] text-red-600 truncate mt-0.5"
+                              title={r.last_email_error}
+                            >
+                              {r.last_email_error}
+                            </p>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="max-w-[220px]">
+                          <span className="text-xs font-semibold text-amber-800">NOT SENT</span>
+                          <p className="text-[11px] text-amber-700 truncate mt-0.5">
+                            {r.last_email_error || 'Receipt email not sent yet'}
+                          </p>
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-3 text-xs text-slate-600 tabular-nums">
                       {new Date(r.paid_at ?? r.created_at).toLocaleDateString('en-IN')}
@@ -167,10 +180,20 @@ export function AdminReceiptsPage({ token }: { token: string }) {
                           type="button"
                           disabled={resendingId === r.id}
                           onClick={() => handleResend(r.id)}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[#0F2D5C] text-xs font-medium text-white hover:bg-[#1E3A8A] disabled:opacity-50"
+                          className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded text-xs font-medium text-white disabled:opacity-50 ${
+                            r.email_status === 'sent'
+                              ? 'bg-[#0F2D5C] hover:bg-[#1E3A8A]'
+                              : 'bg-[#EA580C] hover:bg-[#C2410C]'
+                          }`}
                         >
                           <Mail className="w-3.5 h-3.5" />
-                          <span>{r.email_status === 'sent' ? 'Resend' : 'Retry Email'}</span>
+                          <span>
+                            {r.email_status === 'sent'
+                              ? 'Resend'
+                              : r.email_status === 'failed'
+                                ? 'Retry Email'
+                                : 'Send Email'}
+                          </span>
                         </button>
                       </div>
                     </td>

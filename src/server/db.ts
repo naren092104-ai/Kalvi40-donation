@@ -4,10 +4,12 @@ import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type {
   AdminUser,
+  AdminUserPublic,
   DashboardStats,
   Donation,
   DonationWithDonor,
   Donor,
+  DonorSummary,
   EmailStatus,
   PaymentWebhookEvent,
   PlatformSettings,
@@ -36,6 +38,7 @@ const DEFAULT_SETTINGS: PlatformSettings = {
   support_phone: '',
   custom_logo_data_url: '',
   pan_field_mode: 'optional',
+  pan_mandatory_above_amount: null,
   min_donation_amount: 10,
   max_donation_amount: 100000,
   impact_students_supported: '',
@@ -47,6 +50,29 @@ const DEFAULT_SETTINGS: PlatformSettings = {
 
 const DATA_DIR = path.resolve(process.cwd(), '.data');
 const DATA_FILE = path.join(DATA_DIR, 'kalvi40-db.json');
+const SETTINGS_EXTRAS_FILE = path.join(DATA_DIR, 'kalvi40-settings-extras.json');
+
+function readSettingsExtras(): { pan_mandatory_above_amount?: number | null } {
+  try {
+    if (!fs.existsSync(SETTINGS_EXTRAS_FILE)) return {};
+    return JSON.parse(fs.readFileSync(SETTINGS_EXTRAS_FILE, 'utf8')) as {
+      pan_mandatory_above_amount?: number | null;
+    };
+  } catch {
+    return {};
+  }
+}
+
+function writeSettingsExtras(extras: { pan_mandatory_above_amount?: number | null }): void {
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(SETTINGS_EXTRAS_FILE, JSON.stringify(extras, null, 2), 'utf8');
+  } catch {
+    // Ignore disk write issues cleanly
+  }
+}
 
 let supabaseClient: SupabaseClient | null | undefined;
 let supabaseSchemaReady: boolean | null = null;
@@ -166,29 +192,32 @@ function writeLocalState(state: LocalDatabaseState): void {
 
 function formatReceiptNumber(seq: number, date = new Date()): string {
   const year = date.getFullYear();
-  return `K40-${year}-${String(seq).padStart(5, '0')}`;
+  return `KALVI40-${year}-${String(seq).padStart(5, '0')}`;
 }
 
 async function generateNextReceiptNumberSupabase(sb: SupabaseClient): Promise<string> {
   const year = new Date().getFullYear();
-  const prefix = `K40-${year}-`;
   const { data, error } = await sb
     .from('donations')
     .select('receipt_number')
-    .like('receipt_number', `${prefix}%`)
-    .order('receipt_number', { ascending: false })
-    .limit(1);
+    .or(`receipt_number.like.KALVI40-${year}-%,receipt_number.like.K40-${year}-%`);
 
   if (error) {
     throw new Error('Failed to generate receipt sequence', { cause: error });
   }
-  let nextSeq = 1;
-  if (data && data.length > 0 && data[0].receipt_number) {
-    const parts = String(data[0].receipt_number).split('-');
-    const lastNum = Number(parts[2]);
-    if (Number.isFinite(lastNum)) nextSeq = lastNum + 1;
+  let maxSeq = 0;
+  const seqRegex = new RegExp(`^(?:KALVI40|K40)-${year}-(\\d+)$`);
+  for (const row of data ?? []) {
+    const numStr = row?.receipt_number ? String(row.receipt_number) : '';
+    const match = seqRegex.exec(numStr);
+    if (match) {
+      const parsed = Number(match[1]);
+      if (Number.isFinite(parsed) && parsed > maxSeq) {
+        maxSeq = parsed;
+      }
+    }
   }
-  return formatReceiptNumber(nextSeq);
+  return formatReceiptNumber(maxSeq + 1);
 }
 
 export async function getPlatformSettings(): Promise<PlatformSettings> {
@@ -206,16 +235,30 @@ export async function getPlatformSettings(): Promise<PlatformSettings> {
     console.error('Supabase getPlatformSettings error:', error);
     return { ...DEFAULT_SETTINGS };
   }
+  const extras = readSettingsExtras();
+  const resolvePanThreshold = (row: Record<string, unknown> | null | undefined): number | null => {
+    if (row && 'pan_mandatory_above_amount' in row) {
+      const val = row.pan_mandatory_above_amount;
+      return val !== null && val !== undefined && Number(val) > 0 ? Number(val) : null;
+    }
+    const extraVal = extras.pan_mandatory_above_amount;
+    return extraVal !== null && extraVal !== undefined && Number(extraVal) > 0
+      ? Number(extraVal)
+      : null;
+  };
+
   if (!data) {
+    const { pan_mandatory_above_amount: _omit, ...baseDefaults } = DEFAULT_SETTINGS;
     const { data: inserted, error: insErr } = await sb
       .from('platform_settings')
-      .upsert({ ...DEFAULT_SETTINGS }, { onConflict: 'id' })
+      .upsert(baseDefaults, { onConflict: 'id' })
       .select('*')
       .single();
     if (insErr || !inserted) return { ...DEFAULT_SETTINGS };
     return {
       ...DEFAULT_SETTINGS,
       ...inserted,
+      pan_mandatory_above_amount: resolvePanThreshold(inserted as Record<string, unknown>),
       min_donation_amount: Number(inserted.min_donation_amount),
       max_donation_amount: Number(inserted.max_donation_amount),
     };
@@ -223,6 +266,7 @@ export async function getPlatformSettings(): Promise<PlatformSettings> {
   return {
     ...DEFAULT_SETTINGS,
     ...data,
+    pan_mandatory_above_amount: resolvePanThreshold(data as Record<string, unknown>),
     min_donation_amount: Number(data.min_donation_amount),
     max_donation_amount: Number(data.max_donation_amount),
   };
@@ -246,23 +290,60 @@ export async function updatePlatformSettings(
   }
 
   const current = await getPlatformSettings();
-  const next = {
+  const next: PlatformSettings = {
     ...current,
     ...updates,
     id: 'default',
     updated_at: updatedAt,
   };
+
+  writeSettingsExtras({ pan_mandatory_above_amount: next.pan_mandatory_above_amount ?? null });
+
   const { data, error } = await sb
     .from('platform_settings')
     .upsert(next, { onConflict: 'id' })
     .select('*')
     .single();
-  if (error || !data) {
+
+  if (error) {
+    // Graceful fallback if remote Supabase table has not added pan_mandatory_above_amount column yet
+    const msg = `${error.code ?? ''} ${error.message ?? ''}`;
+    if (
+      error.code === 'PGRST204' ||
+      error.code === '42703' ||
+      msg.includes('pan_mandatory_above_amount')
+    ) {
+      const { pan_mandatory_above_amount: _omit, ...withoutThreshold } = next;
+      const retry = await sb
+        .from('platform_settings')
+        .upsert(withoutThreshold, { onConflict: 'id' })
+        .select('*')
+        .single();
+      if (retry.error || !retry.data) {
+        throw new Error('Failed to save platform settings', { cause: retry.error });
+      }
+      return {
+        ...next,
+        ...retry.data,
+        pan_mandatory_above_amount: next.pan_mandatory_above_amount ?? null,
+        min_donation_amount: Number(retry.data.min_donation_amount),
+        max_donation_amount: Number(retry.data.max_donation_amount),
+      };
+    }
     throw new Error('Failed to save platform settings', { cause: error });
+  }
+  if (!data) {
+    throw new Error('Failed to save platform settings');
   }
   return {
     ...next,
     ...data,
+    pan_mandatory_above_amount:
+      'pan_mandatory_above_amount' in data
+        ? data.pan_mandatory_above_amount !== null && data.pan_mandatory_above_amount !== undefined
+          ? Number(data.pan_mandatory_above_amount)
+          : null
+        : next.pan_mandatory_above_amount ?? null,
     min_donation_amount: Number(data.min_donation_amount),
     max_donation_amount: Number(data.max_donation_amount),
   };
@@ -456,6 +537,7 @@ export async function markDonationPaidIdempotent(params: {
   razorpay_order_id: string;
   razorpay_payment_id: string;
   payment_method: string | null;
+  paid_at?: string;
 }): Promise<{ record: DonationWithDonor; newlyPaid: boolean }> {
   const existing = await getDonationWithDonorByOrderId(params.razorpay_order_id);
   if (!existing) {
@@ -466,7 +548,7 @@ export async function markDonationPaidIdempotent(params: {
     return { record: existing, newlyPaid: false };
   }
 
-  const paidAt = existing.paid_at ?? new Date().toISOString();
+  const paidAt = existing.paid_at ?? params.paid_at ?? new Date().toISOString();
   const receiptToken = existing.receipt_token ?? crypto.randomBytes(24).toString('hex');
 
   const sb = await getSupabase();
@@ -694,6 +776,7 @@ export async function updateWebhookEventStatus(
 export async function listDonationsForAdmin(filters: {
   search?: string;
   status?: string;
+  emailStatus?: string;
   fromDate?: string;
   toDate?: string;
 }): Promise<DonationWithDonor[]> {
@@ -726,11 +809,20 @@ export async function listDonationsForAdmin(filters: {
 
   const q = (filters.search ?? '').trim().toLowerCase();
   const status = filters.status && filters.status !== 'all' ? filters.status : null;
+  const emailStatus =
+    filters.emailStatus && filters.emailStatus !== 'all' ? filters.emailStatus : null;
   const fromMs = filters.fromDate ? new Date(`${filters.fromDate}T00:00:00.000Z`).getTime() : null;
   const toMs = filters.toDate ? new Date(`${filters.toDate}T23:59:59.999Z`).getTime() : null;
 
   return list.filter((item) => {
     if (status && item.payment_status !== status) return false;
+    if (emailStatus === 'unsent') {
+      if (item.payment_status !== 'paid' || item.email_status === 'sent') return false;
+    } else if (emailStatus === 'failed') {
+      if (item.payment_status !== 'paid' || item.email_status !== 'failed') return false;
+    } else if (emailStatus === 'sent') {
+      if (item.email_status !== 'sent') return false;
+    }
     const createdMs = new Date(item.created_at).getTime();
     if (fromMs !== null && Number.isFinite(fromMs) && createdMs < fromMs) return false;
     if (toMs !== null && Number.isFinite(toMs) && createdMs > toMs) return false;
@@ -744,6 +836,7 @@ export async function listDonationsForAdmin(filters: {
         item.donor.email,
         item.donor.mobile,
         item.donor.pan_number ?? '',
+        item.donor.address ?? '',
       ]
         .join(' ')
         .toLowerCase();
@@ -764,6 +857,7 @@ export async function getDashboardStats(): Promise<DashboardStats> {
   let todaysDonationsCount = 0;
   let pendingPaymentsCount = 0;
   let failedPaymentsCount = 0;
+  let unsentEmailsCount = 0;
   const paidDonorIds = new Set<string>();
 
   for (const d of all) {
@@ -771,6 +865,9 @@ export async function getDashboardStats(): Promise<DashboardStats> {
       totalDonationsAmount += d.amount;
       totalSuccessfulTransactions += 1;
       paidDonorIds.add(d.donor_id);
+      if (d.email_status !== 'sent') {
+        unsentEmailsCount += 1;
+      }
       const paidTs = new Date(d.paid_at ?? d.created_at).getTime();
       if (paidTs >= startOfToday) {
         todaysDonationsAmount += d.amount;
@@ -791,6 +888,7 @@ export async function getDashboardStats(): Promise<DashboardStats> {
     todaysDonationsCount,
     pendingPaymentsCount,
     failedPaymentsCount,
+    unsentEmailsCount,
   };
 }
 
@@ -876,4 +974,226 @@ export async function listWebhookEvents(limit = 50): Promise<PaymentWebhookEvent
     .limit(limit);
   if (error || !data) return [];
   return data as PaymentWebhookEvent[];
+}
+
+export async function listDonorsWithSummary(): Promise<DonorSummary[]> {
+  const sb = await getSupabase();
+  let donors: Donor[] = [];
+  let donations: Donation[] = [];
+
+  if (!sb) {
+    const state = readLocalState();
+    donors = [...state.donors].sort(
+      (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+    );
+    donations = state.donations;
+  } else {
+    const [donorRes, donRes] = await Promise.all([
+      sb.from('donors').select('*').order('created_at', { ascending: false }).limit(1000),
+      sb
+        .from('donations')
+        .select('id, donor_id, amount, payment_status, paid_at, created_at')
+        .limit(2000),
+    ]);
+    if (donorRes.error) {
+      throw new Error('Failed to load donors', { cause: donorRes.error });
+    }
+    donors = (donorRes.data ?? []) as Donor[];
+    donations = (donRes.data ?? []) as Donation[];
+  }
+
+  const statsMap = new Map<
+    string,
+    {
+      total_donated_amount: number;
+      paid_donations_count: number;
+      total_attempts_count: number;
+      last_donation_at: string | null;
+    }
+  >();
+
+  for (const d of donations) {
+    const cur = statsMap.get(d.donor_id) ?? {
+      total_donated_amount: 0,
+      paid_donations_count: 0,
+      total_attempts_count: 0,
+      last_donation_at: null,
+    };
+    cur.total_attempts_count += 1;
+    if (d.payment_status === 'paid') {
+      cur.total_donated_amount += Number(d.amount);
+      cur.paid_donations_count += 1;
+    }
+    const ts = d.paid_at ?? d.created_at;
+    if (!cur.last_donation_at || new Date(ts).getTime() > new Date(cur.last_donation_at).getTime()) {
+      cur.last_donation_at = ts;
+    }
+    statsMap.set(d.donor_id, cur);
+  }
+
+  return donors.map((donor) => {
+    const s = statsMap.get(donor.id);
+    return {
+      ...donor,
+      total_donated_amount: s?.total_donated_amount ?? 0,
+      paid_donations_count: s?.paid_donations_count ?? 0,
+      total_attempts_count: s?.total_attempts_count ?? 0,
+      last_donation_at: s?.last_donation_at ?? null,
+    };
+  });
+}
+
+export async function updateDonorById(
+  donorId: string,
+  updates: {
+    full_name: string;
+    mobile: string;
+    email: string;
+    pan_number: string | null;
+    address: string | null;
+  }
+): Promise<Donor | null> {
+  const email = updates.email.trim().toLowerCase();
+  const sb = await getSupabase();
+  if (!sb) {
+    const state = readLocalState();
+    const idx = state.donors.findIndex((d) => d.id === donorId);
+    if (idx === -1) return null;
+    const conflict = state.donors.find((d) => d.email.toLowerCase() === email && d.id !== donorId);
+    if (conflict) {
+      throw new Error('Another donor already uses this email address.');
+    }
+    state.donors[idx] = {
+      ...state.donors[idx],
+      full_name: updates.full_name.trim(),
+      mobile: updates.mobile,
+      email,
+      pan_number: updates.pan_number,
+      address: updates.address,
+    };
+    writeLocalState(state);
+    return state.donors[idx];
+  }
+
+  const { data, error } = await sb
+    .from('donors')
+    .update({
+      full_name: updates.full_name.trim(),
+      mobile: updates.mobile,
+      email,
+      pan_number: updates.pan_number,
+      address: updates.address,
+    })
+    .eq('id', donorId)
+    .select('*')
+    .maybeSingle();
+
+  if (error) {
+    if (error.code === '23505') {
+      throw new Error('Another donor already uses this email address.');
+    }
+    throw new Error('Failed to update donor details', { cause: error });
+  }
+  return (data as Donor | null) ?? null;
+}
+
+export async function updateDonationPurposeById(
+  donationId: string,
+  purpose: string
+): Promise<boolean> {
+  const cleanPurpose = purpose.trim();
+  const sb = await getSupabase();
+  if (!sb) {
+    const state = readLocalState();
+    const idx = state.donations.findIndex((d) => d.id === donationId);
+    if (idx === -1) return false;
+    state.donations[idx] = {
+      ...state.donations[idx],
+      purpose: cleanPurpose,
+    };
+    writeLocalState(state);
+    return true;
+  }
+
+  const { error } = await sb
+    .from('donations')
+    .update({ purpose: cleanPurpose })
+    .eq('id', donationId);
+  if (error) {
+    throw new Error('Failed to update donation purpose', { cause: error });
+  }
+  return true;
+}
+
+export async function listAdminUsers(): Promise<AdminUserPublic[]> {
+  const sb = await getSupabase();
+  if (!sb) {
+    return readLocalState().admin_users.map(({ password_hash: _p, ...rest }) => rest);
+  }
+  const { data, error } = await sb
+    .from('admin_users')
+    .select('id, email, role, created_at')
+    .order('created_at', { ascending: false });
+  if (error || !data) return [];
+  return data as AdminUserPublic[];
+}
+
+export async function createAdminUser(params: {
+  email: string;
+  role: 'super_admin' | 'admin';
+  password_hash: string;
+}): Promise<AdminUserPublic> {
+  const normalized = params.email.trim().toLowerCase();
+  const sb = await getSupabase();
+  if (!sb) {
+    const state = readLocalState();
+    if (state.admin_users.some((u) => u.email.toLowerCase() === normalized)) {
+      throw new Error('An admin user with this email already exists.');
+    }
+    const admin: AdminUser = {
+      id: crypto.randomUUID(),
+      email: normalized,
+      role: params.role,
+      password_hash: params.password_hash,
+      created_at: new Date().toISOString(),
+    };
+    state.admin_users.push(admin);
+    writeLocalState(state);
+    const { password_hash: _p, ...pub } = admin;
+    return pub;
+  }
+
+  const { data, error } = await sb
+    .from('admin_users')
+    .insert({
+      email: normalized,
+      role: params.role,
+      password_hash: params.password_hash,
+    })
+    .select('id, email, role, created_at')
+    .single();
+  if (error || !data) {
+    if (error?.code === '23505') {
+      throw new Error('An admin user with this email already exists.');
+    }
+    throw new Error('Failed to create admin user', { cause: error });
+  }
+  return data as AdminUserPublic;
+}
+
+export async function deleteAdminUserById(adminId: string): Promise<boolean> {
+  const sb = await getSupabase();
+  if (!sb) {
+    const state = readLocalState();
+    const idx = state.admin_users.findIndex((u) => u.id === adminId);
+    if (idx === -1) return false;
+    state.admin_users.splice(idx, 1);
+    writeLocalState(state);
+    return true;
+  }
+  const { error } = await sb.from('admin_users').delete().eq('id', adminId);
+  if (error) {
+    throw new Error('Failed to remove admin user', { cause: error });
+  }
+  return true;
 }

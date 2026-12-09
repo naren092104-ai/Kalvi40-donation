@@ -19,6 +19,7 @@ import { AdminLayout } from './pages/admin/AdminLayout.tsx';
 import { AdminLoginPage, type AdminSession } from './pages/admin/AdminLoginPage.tsx';
 import { AdminReceiptsPage } from './pages/admin/AdminReceiptsPage.tsx';
 import { AdminSettingsPage } from './pages/admin/AdminSettingsPage.tsx';
+import { AdminUsersPage } from './pages/admin/AdminUsersPage.tsx';
 import type { PlatformSettings, PublicPlatformConfig } from './types.ts';
 
 const FALLBACK_CONFIG: PublicPlatformConfig = {
@@ -36,6 +37,7 @@ const FALLBACK_CONFIG: PublicPlatformConfig = {
     support_phone: '',
     custom_logo_data_url: '',
     pan_field_mode: 'optional',
+    pan_mandatory_above_amount: null,
     min_donation_amount: 10,
     max_donation_amount: 100000,
     impact_students_supported: '',
@@ -107,6 +109,9 @@ function AppRoutes() {
     } else if (pathname === '/admin/receipts') {
       breadcrumb = 'Receipt Management';
       content = <AdminReceiptsPage token={adminSession.token} />;
+    } else if (pathname === '/admin/users') {
+      breadcrumb = 'User Management';
+      content = <AdminUsersPage token={adminSession.token} />;
     } else if (pathname === '/admin/settings') {
       breadcrumb = 'Settings';
       content = (

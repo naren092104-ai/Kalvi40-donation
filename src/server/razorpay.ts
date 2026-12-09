@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import Razorpay from 'razorpay';
-import type { RazorpayStatusSummary } from '../types.ts';
+import type { RazorpayCapturedPayment, RazorpayStatusSummary } from '../types.ts';
 
 function cleanEnvValue(raw: string | undefined): string {
   if (!raw) return '';
@@ -369,4 +369,85 @@ export async function fetchAndVerifyCapturedPayment(params: {
     status: payment.status,
     reason: `Payment not captured (status: ${payment.status}).`,
   };
+}
+
+export async function fetchRazorpayCapturedPayments(
+  count = 50
+): Promise<RazorpayCapturedPayment[]> {
+  const { client, mode, keyId } = getRazorpayClient();
+  const safeCount = Math.min(Math.max(Math.trunc(count), 1), 100);
+  try {
+    const res = await client.payments.all({ count: safeCount });
+    const items = Array.isArray(res?.items) ? res.items : [];
+    const results: RazorpayCapturedPayment[] = [];
+
+    for (const raw of items) {
+      const p = raw as unknown as Record<string, unknown>;
+      const status = typeof p.status === 'string' ? p.status : '';
+      const captured = Boolean(p.captured) || status === 'captured';
+      if (!captured) continue;
+
+      const notes =
+        p.notes && typeof p.notes === 'object' && !Array.isArray(p.notes)
+          ? (p.notes as Record<string, unknown>)
+          : {};
+      const card =
+        p.card && typeof p.card === 'object' && !Array.isArray(p.card)
+          ? (p.card as Record<string, unknown>)
+          : null;
+
+      const email = String(p.email ?? notes.donor_email ?? notes.email ?? '').trim();
+      const contact = String(p.contact ?? notes.donor_mobile ?? notes.mobile ?? '').trim();
+      const donorNameRaw = String(
+        notes.donor_name ?? notes.name ?? notes.full_name ?? card?.name ?? ''
+      ).trim();
+      const donorName =
+        donorNameRaw || (email && email.includes('@') ? email.split('@')[0] : '') || 'Razorpay Donor';
+      const purpose = String(notes.purpose ?? 'General Education Fund').trim() || 'General Education Fund';
+
+      const method = typeof p.method === 'string' ? p.method : null;
+      const vpa = typeof p.vpa === 'string' && p.vpa.trim() ? p.vpa.trim() : null;
+      const bank = typeof p.bank === 'string' && p.bank.trim() ? p.bank.trim() : null;
+      const wallet = typeof p.wallet === 'string' && p.wallet.trim() ? p.wallet.trim() : null;
+      const cardLast4 = typeof card?.last4 === 'string' && card.last4.trim() ? `•••• ${card.last4.trim()}` : null;
+      const methodDetails = vpa || bank || wallet || cardLast4 || null;
+
+      const amountPaise = Number(p.amount ?? 0);
+      const createdSec = Number(p.created_at ?? 0);
+      const createdAt =
+        Number.isFinite(createdSec) && createdSec > 0
+          ? new Date(createdSec * 1000).toISOString()
+          : new Date().toISOString();
+
+      results.push({
+        paymentId: String(p.id ?? ''),
+        orderId: typeof p.order_id === 'string' && p.order_id.trim() ? p.order_id.trim() : null,
+        amount: Math.round((amountPaise / 100) * 100) / 100,
+        currency: String(p.currency ?? 'INR'),
+        status,
+        captured: true,
+        method,
+        methodDetails,
+        donorName,
+        email,
+        contact,
+        purpose,
+        createdAt,
+        linkedDonationId: null,
+        linkedReceiptNumber: null,
+        linkedPaymentStatus: null,
+      });
+    }
+
+    return results;
+  } catch (err) {
+    const rawMsg = extractRazorpayErrorMessage(
+      err,
+      'Failed to fetch captured payments from Razorpay.'
+    );
+    if (rawMsg.toLowerCase().includes('authentication failed')) {
+      throw new Error(formatAuthError(mode, keyId));
+    }
+    throw new Error(rawMsg);
+  }
 }

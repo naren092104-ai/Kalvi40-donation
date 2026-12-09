@@ -128,7 +128,6 @@ export async function authenticateAdmin(
       };
       return { token: signAdminToken(payload), email, role: 'super_admin' };
     }
-    return null;
   }
 
   const admin = await getAdminUserByEmail(email);

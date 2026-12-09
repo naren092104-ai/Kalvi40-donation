@@ -35,6 +35,14 @@ function formatNumericDate(iso: string | null | undefined): string {
   return `${d}-${m}-${y}`;
 }
 
+function normalizeBrandDisplayName(orgName: string | null | undefined): string {
+  const raw = (orgName || 'KALVI40').trim();
+  if (/^kalvi\s*40$/i.test(raw)) {
+    return 'KALVI40';
+  }
+  return raw;
+}
+
 function parseCustomLogoBuffer(dataUrl: string): { buffer: Buffer; isDefault: boolean } | null {
   if (dataUrl) {
     const match = /^data:image\/(png|jpeg|jpg);base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl.trim());
@@ -86,12 +94,15 @@ export async function generateReceiptPdfBuffer(
     const pageWidth = 595;
     const pageHeight = 366;
 
+    const brandTitle = normalizeBrandDisplayName(settings.organization_name);
+    const legalIssuer = (settings.legal_issuer_name || '').trim();
+
     const doc = new PDFDocument({
       size: [pageWidth, pageHeight],
       margin: 0,
       info: {
-        Title: `KALVI 40 Donation Receipt - ${donation.receipt_number ?? donation.razorpay_order_id}`,
-        Author: settings.legal_issuer_name || 'KALVI 40',
+        Title: `${brandTitle} Donation Receipt - ${donation.receipt_number ?? donation.razorpay_order_id}`,
+        Author: legalIssuer || brandTitle,
         Subject: 'Official Donation Receipt',
       },
     });
@@ -117,7 +128,7 @@ export async function generateReceiptPdfBuffer(
       .strokeColor('#CBD5E1')
       .stroke();
 
-    // Circular KALVI 40 Logo on top-left of header
+    // Circular KALVI40 Logo on top-left of header
     const logoAsset = parseCustomLogoBuffer(settings.custom_logo_data_url);
     if (logoAsset) {
       try {
@@ -144,45 +155,28 @@ export async function generateReceiptPdfBuffer(
       }
     }
 
-    // Top Centered Legal Issuer Header (matching physical receipt hierarchy)
-    const issuerName = (
-      settings.legal_issuer_name ||
-      settings.organization_name ||
-      'KALVI 40'
-    ).trim();
+    // Top Centered Header with KALVI40 branding + Legal Trust details
+    doc
+      .fillColor(deepBlue)
+      .font('Helvetica-Bold')
+      .fontSize(17)
+      .text(brandTitle, marginX + 56, 18, {
+        width: innerWidth - 112,
+        align: 'center',
+      });
 
-    const trustMatch = /^(.+?)\s+(TRUST)$/i.exec(issuerName);
-    let headerY = 44;
+    let headerY = 38;
 
-    if (trustMatch) {
+    if (legalIssuer && legalIssuer.toLowerCase() !== brandTitle.toLowerCase()) {
       doc
         .fillColor(navy)
         .font('Helvetica-Bold')
-        .fontSize(18)
-        .text(trustMatch[1], marginX + 56, 19, {
+        .fontSize(9.5)
+        .text(legalIssuer, marginX + 56, headerY, {
           width: innerWidth - 112,
           align: 'center',
         });
-      doc
-        .fillColor(navy)
-        .font('Helvetica-Bold')
-        .fontSize(8)
-        .text(trustMatch[2].toUpperCase(), marginX + 56, 39, {
-          width: innerWidth - 112,
-          align: 'center',
-          characterSpacing: 1.5,
-        });
-      headerY = 51;
-    } else {
-      doc
-        .fillColor(navy)
-        .font('Helvetica-Bold')
-        .fontSize(17)
-        .text(issuerName, marginX + 56, 22, {
-          width: innerWidth - 112,
-          align: 'center',
-        });
-      headerY = 44;
+      headerY += 12;
     }
 
     if (settings.registration_number?.trim()) {
@@ -191,27 +185,27 @@ export async function generateReceiptPdfBuffer(
       doc
         .fillColor(slate700)
         .font('Helvetica-Bold')
-        .fontSize(8.3)
-        .text(formattedReg, marginX + 46, headerY, {
-          width: innerWidth - 92,
+        .fontSize(7.8)
+        .text(formattedReg, marginX + 52, headerY, {
+          width: innerWidth - 104,
           align: 'center',
         });
-      headerY += 11;
+      headerY += 10.5;
     }
 
     if (settings.registered_address?.trim()) {
       doc
         .fillColor(slate700)
         .font('Helvetica-Bold')
-        .fontSize(8)
-        .text(settings.registered_address.trim(), marginX + 24, headerY, {
-          width: innerWidth - 48,
+        .fontSize(7.6)
+        .text(settings.registered_address.trim(), marginX + 46, headerY, {
+          width: innerWidth - 92,
           align: 'center',
         });
     }
 
     // Row 2: R. No. (left) | [ RECEIPT ] dark box (center) | Date (right)
-    const row2Y = 84;
+    const row2Y = 86;
     const receiptNum = donation.receipt_number ?? 'PENDING';
     const receiptDateUpper = formatReceiptDateUpper(donation.paid_at ?? donation.created_at);
 
@@ -222,9 +216,9 @@ export async function generateReceiptPdfBuffer(
       .font('Courier-Bold')
       .fontSize(10.5)
       .text(receiptNum, marginX + 42, row2Y + 1);
-    drawDottedLine(doc, marginX + 38, marginX + 165, row2Y + 14);
+    drawDottedLine(doc, marginX + 38, marginX + 166, row2Y + 14);
 
-    // Center: Dark RECEIPT pill block
+    // Center: Dark RECEIPT block
     const badgeW = 76;
     const badgeH = 17;
     const badgeX = (pageWidth - badgeW) / 2;
@@ -240,7 +234,7 @@ export async function generateReceiptPdfBuffer(
       });
 
     // Right: Date
-    const dateLabelX = pageWidth - marginX - 165;
+    const dateLabelX = pageWidth - marginX - 122;
     doc.fillColor(navy).font('Helvetica-Bold').fontSize(9.5).text('Date :', dateLabelX, row2Y + 3);
     doc
       .fillColor(inkBlue)
@@ -249,10 +243,14 @@ export async function generateReceiptPdfBuffer(
       .text(receiptDateUpper, dateLabelX + 36, row2Y + 1);
     drawDottedLine(doc, dateLabelX + 32, pageWidth - marginX, row2Y + 14);
 
-    // Body Lines matching physical receipt wording & dotted underlines
+    // Body Lines matching classic physical receipt wording & dotted underlines
     const lineStartX = marginX;
     const lineEndX = pageWidth - marginX;
-    let bodyY = 114;
+    const donorAddress = donation.donor.address?.trim() || '';
+    const hasAddress = donorAddress.length > 0;
+
+    let bodyY = hasAddress ? 116 : 122;
+    const rowStep = hasAddress ? 26 : 31;
 
     // Line 1: Received with thanks from Mr./Mrs. [Donor Name] the sum of
     const donorDisplay = donation.donor.pan_number
@@ -284,27 +282,28 @@ export async function generateReceiptPdfBuffer(
       .fontSize(10.5)
       .text('the sum of', nameFieldEnd + 6, bodyY);
 
-    // Line 2: Address : [Donor Address]
-    bodyY += 25;
-    const donorAddressDisplay = donation.donor.address?.trim() || '—';
-    doc
-      .fillColor(navy)
-      .font('Helvetica-Oblique')
-      .fontSize(10)
-      .text('Address :', lineStartX, bodyY);
-    const addrStart = lineStartX + 50;
-    drawDottedLine(doc, addrStart, lineEndX, bodyY + 12);
-    doc
-      .fillColor(inkBlue)
-      .font('Helvetica-Bold')
-      .fontSize(9.8)
-      .text(donorAddressDisplay, addrStart + 6, bodyY - 0.5, {
-        width: lineEndX - addrStart - 10,
-        ellipsis: true,
-      });
+    // Line 2 (Optional): Address : [Donor Address] — ONLY shown when donor filled in address
+    if (hasAddress) {
+      bodyY += rowStep;
+      doc
+        .fillColor(navy)
+        .font('Helvetica-Oblique')
+        .fontSize(10)
+        .text('Address :', lineStartX, bodyY);
+      const addrStart = lineStartX + 50;
+      drawDottedLine(doc, addrStart, lineEndX, bodyY + 12);
+      doc
+        .fillColor(inkBlue)
+        .font('Helvetica-Bold')
+        .fontSize(9.8)
+        .text(donorAddress, addrStart + 6, bodyY - 0.5, {
+          width: lineEndX - addrStart - 10,
+          ellipsis: true,
+        });
+    }
 
     // Line 3: Rs. [Amount/-] (Rupees [Amount in Words] only)
-    bodyY += 26;
+    bodyY += rowStep;
     const amountStr = `${formatINR(donation.amount)}/-`;
     const wordsClean = numberToIndianWords(donation.amount)
       .replace(/^Rupees\s+/i, '')
@@ -344,9 +343,9 @@ export async function generateReceiptPdfBuffer(
       .fontSize(10.5)
       .text('only)', wordsEnd + 4, bodyY);
 
-    // Line 4: towards [Purpose - Kalvi 40]
-    bodyY += 26;
-    const purposeText = `Donation - ${settings.organization_name || 'Kalvi 40'} (${donation.purpose})`;
+    // Line 4: towards Donation - KALVI40 (Purpose)
+    bodyY += rowStep;
+    const purposeText = `Donation - ${brandTitle} (${donation.purpose})`;
     doc
       .fillColor(navy)
       .font('Helvetica-Oblique')
@@ -363,8 +362,8 @@ export async function generateReceiptPdfBuffer(
         ellipsis: true,
       });
 
-    // Line 5: by Online / UPI / Card / Payment ID .... Dt. [DD-MM-YYYY]
-    bodyY += 26;
+    // Line 5: by Online / UPI / Card : ... Dt. [DD-MM-YYYY]
+    bodyY += rowStep;
     const methodLabel = donation.payment_method
       ? donation.payment_method.toUpperCase()
       : 'ONLINE';
@@ -378,7 +377,7 @@ export async function generateReceiptPdfBuffer(
       .text('by Online / UPI / Card :', lineStartX, bodyY);
 
     const payStart = lineStartX + 126;
-    const dtLabelX = lineEndX - 108;
+    const dtLabelX = lineEndX - 96;
     drawDottedLine(doc, payStart, dtLabelX - 6, bodyY + 12);
     doc
       .fillColor(inkBlue)
@@ -395,21 +394,21 @@ export async function generateReceiptPdfBuffer(
       .fillColor(inkBlue)
       .font('Courier-Bold')
       .fontSize(10)
-      .text(txNumericDate, dtLabelX + 26, bodyY);
+      .text(txNumericDate, dtLabelX + 25, bodyY);
 
     // Bottom Section (3 columns matching physical receipt)
-    const footerY = 262;
+    const footerY = 264;
 
     // Bottom Left: Bold Rs. [Amount/-] underlined + donor email/mobile micro-reference
     doc
       .fillColor(navy)
       .font('Helvetica-BoldOblique')
       .fontSize(14)
-      .text('Rs.', lineStartX, footerY + 26);
+      .text('Rs.', lineStartX, footerY + 24);
 
     doc
-      .moveTo(lineStartX + 26, footerY + 42)
-      .lineTo(lineStartX + 150, footerY + 42)
+      .moveTo(lineStartX + 26, footerY + 40)
+      .lineTo(lineStartX + 150, footerY + 40)
       .lineWidth(1)
       .strokeColor(navy)
       .stroke();
@@ -418,7 +417,7 @@ export async function generateReceiptPdfBuffer(
       .fillColor(inkBlue)
       .font('Helvetica-Bold')
       .fontSize(14)
-      .text(amountStr, lineStartX + 32, footerY + 24);
+      .text(amountStr, lineStartX + 32, footerY + 22);
 
     doc
       .fillColor(slate500)
@@ -427,13 +426,13 @@ export async function generateReceiptPdfBuffer(
       .text(
         `Donor: ${donation.donor.mobile} · ${donation.donor.email}`,
         lineStartX,
-        footerY + 52,
+        footerY + 50,
         { width: 175, ellipsis: true }
       );
 
-    // Bottom Center: Rectangular Stamp Box (Tax exemption ONLY if legally verified in Admin Settings)
+    // Bottom Center: Rectangular Stamp Box
     const stampX = 212;
-    const stampY = footerY + 10;
+    const stampY = footerY + 8;
     const stampW = 178;
     const stampH = 54;
 
@@ -483,11 +482,12 @@ export async function generateReceiptPdfBuffer(
 
     // Bottom Right: For <Legal Issuer Name> + Signature + Managing Trustee
     const sigX = pageWidth - marginX - 155;
+    const signatoryOrg = legalIssuer || brandTitle;
     doc
       .fillColor(navy)
       .font('Helvetica-Bold')
       .fontSize(9.5)
-      .text(`For ${issuerName}`, sigX, footerY + 4, {
+      .text(`For ${signatoryOrg}`, sigX, footerY + 4, {
         width: 155,
         align: 'center',
       });
